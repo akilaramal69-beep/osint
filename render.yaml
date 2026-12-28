@@ -17,6 +17,8 @@ services:
         sync: false
       - key: GOOGLE_VISION_API_KEY
         sync: false
+      - key: TYPESAFE_API_KEY
+        sync: false
       # Optional tuning:
       - key: PHOTOSCAN_URL
         value: https://photoscan-2j9p.zai-ai.site

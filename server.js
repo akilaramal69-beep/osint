@@ -5,9 +5,12 @@
  *
  * Endpoints:
  *   GET  /api/health      — liveness probe
- *   GET  /api/config      — which integrations are configured (never leaks keys)
- *   POST /api/scan/url    — { url }  -> VirusTotal verdict + traced redirect path + final page meta
- *   POST /api/scan/image  — { image, prompt? } (data URL / base64 / image URL) -> PhotoScan + Google Vision WEB_DETECTION
+ *   GET  /api/config       — which capabilities are configured (generic flags, never leaks providers)
+ *   POST /api/scan/url     — { url } -> engine verdict + traced redirect path + AI safety verdict
+ *   POST /api/scan/image   — { image, prompt? } (data URL / base64 / image URL) -> AI analysis + web presence
+ *
+ * NOTE: messages returned to clients never name third-party providers — the UI stays white-labeled.
+ *       Provider details are only written to server logs (deployer-facing) and the README.
  */
 
 const express = require('express');
@@ -20,7 +23,8 @@ const PORT = process.env.PORT || 3000;
 const MAX_BODY_MB = Math.max(1, parseInt(process.env.MAX_UPLOAD_MB || '15', 10) || 15);
 const MAX_HOPS = Math.min(20, Math.max(1, parseInt(process.env.TRACE_MAX_HOPS || '10', 10) || 10));
 const HOP_TIMEOUT_MS = 15000;
-const PHOTOSCAN_TIMEOUT_MS = 95000;
+const ANALYSIS_TIMEOUT_MS = 95000;
+const AI_TIMEOUT_MS = 30000;
 
 app.set('trust proxy', true);
 app.use(express.json({ limit: `${MAX_BODY_MB + 10}mb` }));
@@ -49,6 +53,9 @@ const UA =
 const CONFIG = {
   vtKey: process.env.VT_API_KEY || '',
   visionKey: process.env.GOOGLE_VISION_API_KEY || '',
+  aiKey: process.env.TYPESAFE_API_KEY || process.env.JEVAI_API_KEY || '',
+  aiModel: process.env.JEVAI_MODEL || 'jev-latest',
+  aiUrl: (process.env.JEVAI_URL || 'https://api.typesafe.ai/v1/systemone').replace(/\/+$/, ''),
   photoscanUrl: (process.env.PHOTOSCAN_URL || 'https://photoscan-2j9p.zai-ai.site').replace(/\/+$/, ''),
   photoscanPrompt:
     process.env.PHOTOSCAN_PROMPT ||
@@ -110,7 +117,15 @@ function isPrivateIp(ip) {
   return false;
 }
 
+const dnsCache = new Map();
 async function resolvePublicHost(hostname) {
+  if (dnsCache.has(hostname)) {
+    const cached = dnsCache.get(hostname);
+    if (Date.now() - cached.at < 60000) {
+      if (cached.blocked) throw httpError(403, `Blocked non-public host (${hostname} → ${cached.addr})`);
+      return cached.addrs;
+    }
+  }
   let addrs;
   try {
     addrs = await dns.lookup(hostname, { all: true });
@@ -119,7 +134,12 @@ async function resolvePublicHost(hostname) {
   }
   if (!addrs || !addrs.length) throw httpError(400, `Cannot resolve host "${hostname}"`);
   const bad = addrs.find((a) => isPrivateIp(a.address));
-  if (bad) throw httpError(403, `Blocked non-public host (${hostname} → ${bad.address})`);
+  if (bad) {
+    dnsCache.set(hostname, { at: Date.now(), blocked: true, addr: bad.address });
+    throw httpError(403, `Blocked non-public host (${hostname} → ${bad.address})`);
+  }
+  if (dnsCache.size > 2000) dnsCache.clear();
+  dnsCache.set(hostname, { at: Date.now(), addrs: addrs.map((a) => a.address) });
   return addrs.map((a) => a.address);
 }
 
@@ -177,6 +197,23 @@ function extractPageMeta(html, baseUrl) {
       /* ignore */
     }
   }
+  // credential-harvesting signal: password form on the page
+  meta.hasPasswordInput = /<input[^>]+type\s*=\s*["']?password/i.test(html);
+  // client-side redirect signal: <meta http-equiv="refresh" content="…;url=…">
+  const mr = html.match(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["']?([^"'>]+)/i);
+  if (mr) {
+    const content = mr[1].trim();
+    const urlMatch = content.match(/url\s*=\s*(.+)$/i);
+    if (urlMatch) {
+      try {
+        meta.metaRefreshTarget = new URL(decodeEntities(urlMatch[1].replace(/['"]/g, '').trim()), baseUrl).href;
+      } catch {
+        meta.metaRefreshTarget = 'invalid target';
+      }
+    } else {
+      meta.metaRefreshTarget = '(self reload)';
+    }
+  }
   return meta;
 }
 
@@ -184,10 +221,13 @@ function extractPageMeta(html, baseUrl) {
 // redirect-path tracer (the "automated browser path" — real traced hops)
 // ---------------------------------------------------------------------------
 
+const IP_HOST_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
+
 async function traceUrl(startUrl) {
   const hops = [];
   let current = startUrl.href;
   let truncated = false;
+  const hostsSeen = new Set();
 
   for (let i = 0; i <= MAX_HOPS; i++) {
     let u;
@@ -201,6 +241,7 @@ async function traceUrl(startUrl) {
       url: u.href,
       host: u.hostname,
       secure: u.protocol === 'https:',
+      isIpHost: IP_HOST_RE.test(u.hostname),
       ip: '',
       status: 0,
       statusText: '',
@@ -211,6 +252,7 @@ async function traceUrl(startUrl) {
       error: '',
     };
     hops.push(hop);
+    hostsSeen.add(u.hostname);
 
     // DNS + SSRF guard (loopback / RFC1918 / link-local / metadata endpoints)
     try {
@@ -263,17 +305,33 @@ async function traceUrl(startUrl) {
     break;
   }
 
+  let crossDomainHops = 0;
+  for (const h of hops) {
+    if (h.redirectTo) {
+      try {
+        if (new URL(h.redirectTo).hostname !== h.host) crossDomainHops++;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   return {
     startUrl: startUrl.href,
     hops,
     hopCount: hops.length,
     truncated,
+    totalMs: hops.reduce((a, h) => a + (h.ms || 0), 0),
+    distinctHosts: hostsSeen.size,
+    crossDomainHops,
+    usesIpHost: hops.some((h) => h.isIpHost),
+    idnHomograph: hops.some((h) => /^xn--/i.test(h.host) || h.host.includes('.xn--')),
     privateDowngrade: hops.some((h, idx) => idx > 0 && !h.secure && hops[idx - 1].secure),
   };
 }
 
 // ---------------------------------------------------------------------------
-// VirusTotal (API v3)
+// multi-engine URL reputation (provider: VirusTotal v3 — never named to clients)
 // ---------------------------------------------------------------------------
 
 function vtUrlId(url) {
@@ -281,14 +339,14 @@ function vtUrlId(url) {
 }
 
 async function vtScanUrl(url) {
-  if (!CONFIG.vtKey) throw httpError(503, 'VirusTotal API key not configured — set VT_API_KEY');
+  if (!CONFIG.vtKey) throw httpError(503, 'Security engines are not configured on this deployment');
   const id = vtUrlId(url.href);
   const api = 'https://www.virustotal.com/api/v3';
   const headers = { 'x-apikey': CONFIG.vtKey };
 
   let res = await fetch(`${api}/urls/${id}`, { headers }).catch(() => null);
-  if (res && res.status === 429) throw httpError(429, 'VirusTotal rate limit exceeded (free tier: 4 lookups/min, 500/day)');
-  if (!res) throw httpError(502, 'VirusTotal unreachable');
+  if (res && res.status === 429) throw httpError(429, 'Security engine rate limit reached — wait a minute and try again');
+  if (!res) throw httpError(502, 'Security engine check failed (service unreachable)');
 
   let submitted = false;
   if (res.status === 404) {
@@ -299,8 +357,11 @@ async function vtScanUrl(url) {
       headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ url: url.href }).toString(),
     }).catch(() => null);
-    if (sub && sub.status === 429) throw httpError(429, 'VirusTotal rate limit exceeded (free tier: 4 lookups/min, 500/day)');
-    if (!sub || (sub.status >= 400 && sub.status !== 409)) throw httpError(502, `VirusTotal submission failed (${sub ? sub.status : 'network error'})`);
+    if (sub && sub.status === 429) throw httpError(429, 'Security engine rate limit reached — wait a minute and try again');
+    if (!sub || (sub.status >= 400 && sub.status !== 409)) {
+      console.error('VT submit failed:', sub ? sub.status : 'network error');
+      throw httpError(502, 'Security engine submission failed');
+    }
 
     for (let attempt = 0; attempt < 5; attempt++) {
       await sleep(3000);
@@ -310,12 +371,9 @@ async function vtScanUrl(url) {
   }
 
   if (!res || !res.ok) {
-    throw httpError(
-      res && res.status === 404 ? 504 : 502,
-      res && res.status === 404
-        ? 'URL submitted to VirusTotal — analysis still in progress, retry in ~30 seconds'
-        : `VirusTotal error (${res ? res.status : 'network error'})`
-    );
+    if (res && res.status === 404) throw httpError(504, 'URL submitted for analysis — results still pending, retry in ~30 seconds');
+    console.error('VT lookup failed:', res ? res.status : 'network error');
+    throw httpError(502, 'Security engine check failed');
   }
 
   const json = await res.json().catch(() => null);
@@ -338,8 +396,6 @@ async function vtScanUrl(url) {
   return {
     verdict,
     submitted,
-    id,
-    reportUrl: `https://www.virustotal.com/gui/url/${id}`,
     stats: {
       harmless: stats.harmless || 0,
       malicious: stats.malicious || 0,
@@ -355,14 +411,14 @@ async function vtScanUrl(url) {
 }
 
 // ---------------------------------------------------------------------------
-// Google Cloud Vision — WEB_DETECTION
+// image web-presence search (provider: Google Cloud Vision WEB_DETECTION — never named to clients)
 // ---------------------------------------------------------------------------
 
 async function visionScan(b64) {
-  if (!CONFIG.visionKey) throw httpError(503, 'Google Vision API key not configured — set GOOGLE_VISION_API_KEY');
-  const res = await fetch(`https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(CONFIG.visionKey)}`, {
+  if (!CONFIG.visionKey) throw httpError(503, 'Web-presence search is not configured on this deployment');
+  const res = await fetch('https://vision.googleapis.com/v1/images:annotate', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': CONFIG.visionKey },
     body: JSON.stringify({
       requests: [
         {
@@ -372,14 +428,24 @@ async function visionScan(b64) {
       ],
     }),
   }).catch(() => null);
-  if (!res) throw httpError(502, 'Google Vision unreachable');
+  if (!res) throw httpError(502, 'Web-presence search failed (service unreachable)');
   const json = await res.json().catch(() => null);
   if (!res.ok) {
-    const msg = (json && json.error && json.error.message) || `HTTP ${res.status}`;
-    throw httpError(502, `Google Vision error: ${msg}`);
+    const detail = (json && json.error && json.error.message) || `HTTP ${res.status}`;
+    console.error('Vision error:', res.status, detail);
+    if (res.status === 403)
+      throw httpError(
+        503,
+        'Web-presence search unavailable — the configured credentials were denied. Enable the required API for the key’s project and check the key’s restrictions.'
+      );
+    if (res.status === 400) throw httpError(503, 'Web-presence search unavailable — invalid credentials.');
+    throw httpError(502, 'Web-presence search failed');
   }
   const r = (json && json.responses && json.responses[0]) || {};
-  if (r.error) throw httpError(502, `Google Vision error: ${r.error.message || 'unknown'}`);
+  if (r.error) {
+    console.error('Vision response error:', r.error.message);
+    throw httpError(502, 'Web-presence search failed');
+  }
   const w = r.webDetection || {};
   return {
     bestGuessLabels: (w.bestGuessLabels || []).map((x) => x.label).filter(Boolean),
@@ -394,7 +460,7 @@ async function visionScan(b64) {
 }
 
 // ---------------------------------------------------------------------------
-// PhotoScan (hosted VLM)
+// image content analysis (provider: hosted VLM — never named to clients)
 // ---------------------------------------------------------------------------
 
 function stripCodeFence(s) {
@@ -427,7 +493,6 @@ function normalizePhotoscan(json) {
   );
   const safety = src.safety_assessment || src.safety || {};
   return {
-    model: json.model || null,
     durationMs: typeof json.durationMs === 'number' ? json.durationMs : null,
     description: src.scene_description || src.description || (rawText && !inner ? rawText : '') || '',
     ocr: ocr.filter((t) => t.content),
@@ -449,22 +514,190 @@ async function photoscanScan(dataUrl, prompt) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ image: dataUrl, prompt: prompt || CONFIG.photoscanPrompt, format: 'json' }),
     },
-    PHOTOSCAN_TIMEOUT_MS
+    ANALYSIS_TIMEOUT_MS
   ).catch(() => null);
-  if (!res) throw httpError(502, 'PhotoScan service unreachable');
+  if (!res) throw httpError(502, 'Image analysis service is unreachable');
   const text = await res.text().catch(() => '');
   let json;
   try {
     json = JSON.parse(text);
   } catch {
-    throw httpError(502, `PhotoScan returned a non-JSON response (HTTP ${res.status})`);
+    console.error('PhotoScan non-JSON response:', res.status, text.slice(0, 200));
+    throw httpError(502, 'Image analysis failed (unexpected response)');
   }
-  if (!res.ok) throw httpError(502, `PhotoScan error (HTTP ${res.status}: ${json && (json.error || json.message) || 'unknown'})`);
+  if (!res.ok) {
+    console.error('PhotoScan error:', res.status, json && (json.error || json.message));
+    throw httpError(502, 'Image analysis failed');
+  }
   const normalized = normalizePhotoscan(json);
   if (!normalized.description && !normalized.ocr.length && !normalized.tags.length) {
-    throw httpError(502, 'PhotoScan returned no usable analysis');
+    throw httpError(502, 'Image analysis returned no results');
   }
   return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// AI safety verdict (provider: Jev / TypeSafe System One — never named to clients)
+// ---------------------------------------------------------------------------
+
+const AI_FACTORS = [
+  { key: 'flagged_by_engines', name: 'Flagged by security engines' },
+  { key: 'domain_hopping', name: 'Cross-domain redirect chain' },
+  { key: 'deceptive_domain', name: 'Lookalike / brand-imitating domain' },
+  { key: 'obfuscated_url', name: 'Obfuscated URL structure' },
+  { key: 'insecure_transport', name: 'Insecure (HTTP) transport' },
+  { key: 'suspicious_content', name: 'Suspicious page content' },
+];
+
+async function jevAsk(stateStr, questions) {
+  const call = () =>
+    fetchTimeout(
+      CONFIG.aiUrl,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${CONFIG.aiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ model: CONFIG.aiModel, state: stateStr, questions }),
+      },
+      AI_TIMEOUT_MS
+    ).catch(() => null);
+
+  let res = await call();
+  if (res && (res.status === 429 || res.status >= 500)) {
+    await sleep(1500);
+    res = await call();
+  }
+  if (!res) throw httpError(502, 'AI verdict service is unreachable');
+  if (res.status === 401 || res.status === 403) {
+    console.error('AI verdict auth failed:', res.status);
+    throw httpError(503, 'AI verdict is not configured correctly (invalid credentials)');
+  }
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    console.error('AI verdict error:', res.status, t.slice(0, 300));
+    throw httpError(502, 'AI verdict failed');
+  }
+  return res.json().catch(() => null);
+}
+
+async function aiVerdictScan(urlHref, trace, engines) {
+  if (!CONFIG.aiKey) return { error: 'AI verdict is not configured on this deployment' };
+
+  const hops = (trace && trace.hops) || [];
+  const final = hops[hops.length - 1] || {};
+  const flaggedEngines =
+    engines && !engines.error
+      ? engines.engines
+          .filter((e) => e.category === 'malicious' || e.category === 'suspicious')
+          .slice(0, 15)
+          .map((e) => `${e.engine}: ${e.result || e.category}`)
+      : [];
+
+  const state = {
+    kind: 'link-safety scan report',
+    scannedUrl: urlHref,
+    redirectTrace: {
+      hopCount: trace && trace.hopCount,
+      distinctHosts: trace && trace.distinctHosts,
+      crossDomainRedirects: trace && trace.crossDomainHops,
+      usesIpLiteralHost: !!(trace && trace.usesIpHost),
+      punycodeHost: !!(trace && trace.idnHomograph),
+      httpsDowngrade: !!(trace && trace.privateDowngrade),
+      truncatedAtLimit: !!(trace && trace.truncated),
+      traceError: (trace && trace.error) || null,
+      hops: hops.map((h) => ({
+        url: h.url,
+        httpStatus: h.status || null,
+        https: h.secure,
+        error: h.error || null,
+      })),
+      finalPage:
+        final.page !== undefined && final.page
+          ? {
+              title: final.page.title || null,
+              description: final.page.description || null,
+              hasPasswordLoginForm: !!final.page.hasPasswordInput,
+              metaRefreshTarget: final.page.metaRefreshTarget || null,
+            }
+          : null,
+      finalHopError: final.error || null,
+    },
+    securityEngines:
+      engines && !engines.error
+        ? {
+            verdict: engines.verdict,
+            stats: engines.stats,
+            communityReputation: engines.reputation,
+            flagged: flaggedEngines,
+          }
+        : { unavailable: true, reason: (engines && engines.error) || null },
+  };
+
+  const questions = {
+    verdict: {
+      type: 'choice',
+      instructions: 'Based on this link-scan report, choose the overall safety verdict for a user considering opening this link.',
+      criteria: {
+        safe: 'No credible signs of malicious or deceptive activity',
+        caution: 'Some risk indicators are present, or the destination cannot be fully verified',
+        unsafe: 'Strong indicators of phishing, malware, scam, or deceptive activity',
+      },
+    },
+    risk: {
+      type: 'score',
+      instructions: 'Rate the overall risk to a typical user who opens this link.',
+      criteria: [
+        'Minimal risk — routine, well-known destination',
+        'Low risk — nothing suspicious detected',
+        'Moderate risk — some anomalies worth heeding',
+        'High risk — multiple suspicious indicators',
+        'Severe risk — almost certainly malicious',
+      ],
+    },
+    flagged_by_engines: { type: 'noul', instructions: 'Independent security engines flagged this URL as malicious, suspicious, or phishing' },
+    domain_hopping: { type: 'noul', instructions: 'The redirect chain crosses multiple unrelated domains in a way typical of malicious campaigns' },
+    deceptive_domain: { type: 'noul', instructions: 'A domain in this chain imitates a well-known brand, or uses a lookalike or homograph spelling to deceive users' },
+    obfuscated_url: {
+      type: 'noul',
+      instructions:
+        'The URL structure is obfuscated or suspicious — embedded credentials, an IP-literal host, excessive random-looking subdomains, an abused shortener, or a suspicious file path or query string',
+    },
+    insecure_transport: { type: 'noul', instructions: 'Part or all of the navigation happens over plain HTTP where HTTPS should be used, or HTTPS is downgraded mid-chain' },
+    suspicious_content: { type: 'noul', instructions: 'The final page title, description, or password-form signals suggest phishing, credential harvesting, scams, or other harmful content' },
+  };
+
+  const json = await jevAsk(JSON.stringify(state), questions);
+  if (!json || !json.answers) throw httpError(502, 'AI verdict failed (empty response)');
+
+  const a = json.answers;
+  const choice = a.verdict || {};
+  const risk = a.risk || {};
+  let verdict = ['safe', 'caution', 'unsafe'].includes(choice.choice) ? choice.choice : 'caution';
+  const riskScore = typeof risk.score === 'number' ? Math.max(0, Math.min(1, risk.score / 4)) : null;
+  const confidence = typeof choice.confidence === 'number' ? choice.confidence : null;
+
+  // code guardrail: never let the AI under-call a clearly-flagged URL
+  let adjusted = false;
+  const mal = engines && !engines.error ? engines.stats.malicious || 0 : 0;
+  if (mal >= 2 && verdict === 'safe') {
+    verdict = 'caution';
+    adjusted = true;
+  }
+  if (mal >= 5 && verdict !== 'unsafe') {
+    verdict = 'unsafe';
+    adjusted = true;
+  }
+
+  const factors = AI_FACTORS.map((f) => {
+    const ans = a[f.key];
+    return { name: f.name, value: ans && typeof ans.noul === 'number' ? ans.noul : null };
+  })
+    .filter((f) => f.value !== null)
+    .sort((x, y) => y.value - x.value);
+
+  return { verdict, adjusted, riskScore, confidence, factors };
 }
 
 // ---------------------------------------------------------------------------
@@ -494,9 +727,10 @@ app.get('/api/health', (req, res) => res.json({ ok: true, uptime: process.uptime
 
 app.get('/api/config', (req, res) =>
   res.json({
-    virustotal: Boolean(CONFIG.vtKey),
-    googleVision: Boolean(CONFIG.visionKey),
-    photoScan: true,
+    aiVerdict: Boolean(CONFIG.aiKey),
+    securityEngines: Boolean(CONFIG.vtKey),
+    imageAnalysis: true,
+    imageWeb: Boolean(CONFIG.visionKey),
     maxUploadMb: MAX_BODY_MB,
     maxHops: MAX_HOPS,
   })
@@ -506,12 +740,25 @@ app.post(
   '/api/scan/url',
   wrap(async (req, res) => {
     const url = normalizeInputUrl(req.body && req.body.url);
-    const [trace, vt] = await Promise.allSettled([traceUrl(url), vtScanUrl(url)]);
+    const [traceR, enginesR] = await Promise.allSettled([traceUrl(url), vtScanUrl(url)]);
+    const trace = traceR.status === 'fulfilled' ? traceR.value : { error: (traceR.reason && traceR.reason.message) || 'Trace failed', hops: [] };
+    const engines = enginesR.status === 'fulfilled' ? enginesR.value : { error: (enginesR.reason && enginesR.reason.message) || 'Security engine scan failed' };
+
+    let ai = { error: 'AI verdict is not configured on this deployment' };
+    if (CONFIG.aiKey) {
+      try {
+        ai = await aiVerdictScan(url.href, trace, engines);
+      } catch (e) {
+        ai = { error: (e && e.message) || 'AI verdict failed' };
+      }
+    }
+
     res.json({
       url: url.href,
       scannedAt: new Date().toISOString(),
-      trace: trace.status === 'fulfilled' ? trace.value : { error: (trace.reason && trace.reason.message) || 'Trace failed' },
-      virustotal: vt.status === 'fulfilled' ? vt.value : { error: (vt.reason && vt.reason.message) || 'VirusTotal scan failed' },
+      trace,
+      engines,
+      ai,
     });
   })
 );
@@ -539,7 +786,7 @@ app.post(
       try {
         r = await fetchTimeout(u.href, { redirect: 'manual', headers: { 'user-agent': UA } }, 20000);
       } catch {
-        throw httpError(502, `Could not download image (${/timeout/i.test(String(image)) ? 'timed out' : 'network error'})`);
+        throw httpError(502, 'Could not download image (timed out or network error)');
       }
       if (!r.ok) throw httpError(502, `Could not download image (HTTP ${r.status})`);
       const declared = parseInt(r.headers.get('content-length') || '0', 10);
@@ -578,7 +825,7 @@ app.post(
       dataUrl = `data:${mime};base64,${b64}`;
     }
 
-    const [ps, vis] = await Promise.allSettled([
+    const [analysisR, webR] = await Promise.allSettled([
       photoscanScan(dataUrl, typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt : undefined),
       visionScan(b64),
     ]);
@@ -586,8 +833,8 @@ app.post(
     res.json({
       image: { bytes, mime, sourceUrl },
       scannedAt: new Date().toISOString(),
-      photoscan: ps.status === 'fulfilled' ? ps.value : { error: (ps.reason && ps.reason.message) || 'PhotoScan failed' },
-      vision: vis.status === 'fulfilled' ? vis.value : { error: (vis.reason && vis.reason.message) || 'Vision scan failed' },
+      analysis: analysisR.status === 'fulfilled' ? analysisR.value : { error: (analysisR.reason && analysisR.reason.message) || 'Image analysis failed' },
+      web: webR.status === 'fulfilled' ? webR.value : { error: (webR.reason && webR.reason.message) || 'Web-presence search failed' },
     });
   })
 );
@@ -607,5 +854,6 @@ app.listen(PORT, () => {
   console.log(`TraceLens listening on port ${PORT}`);
   console.log(`  VirusTotal: ${CONFIG.vtKey ? 'configured' : 'NOT configured (set VT_API_KEY)'}`);
   console.log(`  Google Vision: ${CONFIG.visionKey ? 'configured' : 'NOT configured (set GOOGLE_VISION_API_KEY)'}`);
+  console.log(`  AI verdict (Jev): ${CONFIG.aiKey ? 'configured' : 'NOT configured (set TYPESAFE_API_KEY)'}`);
   console.log(`  PhotoScan: ${CONFIG.photoscanUrl}`);
 });

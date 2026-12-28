@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="description" content="TraceLens — OSINT toolkit: scan link safety with VirusTotal, trace redirect paths with an animated browser replay, and run image intelligence with PhotoScan + Google Vision." />
+  <meta name="description" content="TraceLens — OSINT toolkit: scan link safety with security engines and an AI verdict, trace redirect paths with an animated browser replay, and run image intelligence." />
   <meta name="color-scheme" content="dark" />
   <title>TraceLens · OSINT Link &amp; Image Intelligence</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -40,8 +40,6 @@
         Image Scanner
       </button>
     </nav>
-
-    <div class="integration-dots" id="integrationDots" aria-label="API integration status"></div>
   </header>
 
   <main class="shell">
@@ -50,7 +48,7 @@
     <section class="tab-panel active" id="tab-url" role="tabpanel" aria-labelledby="tabBtn-url">
       <div class="hero">
         <h1>Is this link safe <span class="grad-text">to open?</span></h1>
-        <p>Paste any URL — TraceLens checks it against <strong>VirusTotal</strong>'s 70+ engines, traces the real redirect path like a browser, and replays every hop as an animation.</p>
+        <p>Paste any URL — TraceLens checks it against <strong>70+ security engines</strong>, traces the real redirect path like a browser, replays every hop as an animation, and adds an <strong>independent AI safety verdict</strong>.</p>
       </div>
 
       <form class="scan-card" id="urlForm" autocomplete="off">
@@ -67,8 +65,8 @@
       </form>
       <div class="status-line" id="urlStatus" role="status" aria-live="polite"></div>
 
-      <div id="urlKeyWarning" class="notice amber" hidden>
-        <strong>VirusTotal key missing.</strong> Add <code>VT_API_KEY</code> in your Render dashboard under <em>Environment</em>. Path tracing still works without it.
+      <div id="urlLimitedWarning" class="notice amber" hidden>
+        <strong>Limited mode.</strong> Some analysis services aren’t configured on this deployment — results may be partial.
       </div>
 
       <div id="urlResults" class="results" hidden>
@@ -78,11 +76,19 @@
             <button class="btn ghost small" id="urlExportBtn" type="button" title="Copy full JSON report">⧉ Copy JSON</button>
           </div>
         </div>
+
+        <article class="card wide" id="aiCard">
+          <div class="card-head">
+            <h3>AI safety verdict</h3>
+            <span class="chip" id="aiConfidenceChip" hidden></span>
+          </div>
+          <div id="aiBody"></div>
+        </article>
+
         <div class="grid-2">
           <article class="card" id="verdictCard">
             <div class="card-head">
-              <h3>VirusTotal verdict</h3>
-              <a id="vtReportLink" class="card-link" target="_blank" rel="noopener noreferrer" hidden>Full report ↗</a>
+              <h3>Security engine verdict</h3>
             </div>
             <div id="verdictBody"></div>
           </article>
@@ -112,7 +118,7 @@
     <section class="tab-panel" id="tab-image" role="tabpanel" aria-labelledby="tabBtn-image">
       <div class="hero">
         <h1>What does this image <span class="grad-text">reveal?</span></h1>
-        <p>Upload any photo (or paste an image URL) — TraceLens extracts <strong>OCR text, objects &amp; safety signals</strong> via PhotoScan and finds <strong>where the image appears on the web</strong> with Google Vision.</p>
+        <p>Upload any photo (or paste an image URL) — TraceLens extracts <strong>OCR text, objects &amp; safety signals</strong> with AI analysis and finds <strong>where the image appears on the web</strong>.</p>
       </div>
 
       <div class="scan-card">
@@ -133,7 +139,7 @@
       <div class="status-line" id="imageStatus" role="status" aria-live="polite"></div>
 
       <div id="imageKeyWarning" class="notice amber" hidden>
-        <strong>Google Vision key missing.</strong> Add <code>GOOGLE_VISION_API_KEY</code> in your Render dashboard under <em>Environment</em>. PhotoScan analysis still works without it.
+        <strong>Limited mode.</strong> Some analysis services aren’t configured on this deployment — results may be partial.
       </div>
 
       <div id="imageResults" class="results" hidden>
@@ -149,19 +155,17 @@
             <div class="card-head"><h3>Analyzed image</h3></div>
             <div id="imagePreviewBody"></div>
           </article>
-          <article class="card" id="photoscanCard">
+          <article class="card" id="analysisCard">
             <div class="card-head">
-              <h3>PhotoScan analysis</h3>
-              <span class="chip mono" id="psModel"></span>
+              <h3>AI image analysis</h3>
             </div>
-            <div id="photoscanBody"></div>
+            <div id="analysisBody"></div>
           </article>
         </div>
 
         <article class="card wide" id="visionCard">
           <div class="card-head">
-            <h3>Google Vision · web presence</h3>
-            <span class="muted small">WEB_DETECTION</span>
+            <h3>Web presence</h3>
           </div>
           <div id="visionBody"></div>
         </article>

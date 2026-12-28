@@ -16,7 +16,7 @@ const hostOf = (u) => {
 const truncateMiddle = (s, n = 56) =>
   String(s).length <= n ? String(s) : `${String(s).slice(0, n - 18)}…${String(s).slice(-14)}`;
 
-let CONFIG = { virustotal: false, googleVision: false, photoScan: true, maxUploadMb: 15 };
+let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, imageWeb: false, maxUploadMb: 15, maxHops: 10 };
 let lastUrlReport = null;
 let lastImageReport = null;
 let imageDataUrl = null;
@@ -28,26 +28,11 @@ async function init() {
     const r = await fetch('/api/config');
     CONFIG = Object.assign(CONFIG, await r.json());
   } catch {
-    /* server down — dots stay gray */
+    /* server down — warnings stay hidden */
   }
-  renderIntegrationDots();
-  if (!CONFIG.virustotal) $('#urlKeyWarning').hidden = false;
-  if (!CONFIG.googleVision) $('#imageKeyWarning').hidden = false;
+  if (!CONFIG.securityEngines || !CONFIG.aiVerdict) $('#urlLimitedWarning').hidden = false;
+  if (!CONFIG.imageWeb) $('#imageKeyWarning').hidden = false;
   $('#dzHint').textContent = `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — or paste an image URL below`;
-}
-
-function renderIntegrationDots() {
-  const dots = [
-    { name: 'VirusTotal', on: CONFIG.virustotal },
-    { name: 'G·Vision', on: CONFIG.googleVision },
-    { name: 'PhotoScan', on: CONFIG.photoScan },
-  ];
-  $('#integrationDots').innerHTML = dots
-    .map(
-      (d) =>
-        `<span class="int-dot ${d.on ? 'on' : ''}" title="${d.on ? 'API configured' : 'API key missing — add it in Render → Environment'}">${esc(d.name)}<i></i></span>`
-    )
-    .join('');
 }
 
 init();
@@ -117,8 +102,7 @@ async function scanUrl() {
   }
   setBusy($('#urlScanBtn'), true, 'Scanning…');
   $('#urlResults').hidden = true;
-  $('#urlKeyWarning').hidden = CONFIG.virustotal;
-  setStatus('#urlStatus', 'Checking VirusTotal and tracing the link path like a browser…');
+  setStatus('#urlStatus', 'Scanning security engines, tracing the link path like a browser, and forming the AI verdict…');
   $('#urlInput').value = url;
 
   try {
@@ -140,7 +124,8 @@ async function scanUrl() {
 }
 
 function renderUrlResults(data) {
-  renderVerdict(data.virustotal);
+  renderAi(data.ai);
+  renderVerdict(data.engines);
   renderTargetSummary(data.trace);
   const player = new TracePlayer(data.trace, $('#playerMount'));
   player.start();
@@ -150,13 +135,89 @@ function renderUrlResults(data) {
   $('#urlResults').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
+/* ---------------------------- AI verdict card ---------------------------- */
+
+function renderAi(ai) {
+  const body = $('#aiBody');
+  const confChip = $('#aiConfidenceChip');
+  confChip.hidden = true;
+
+  if (!ai || ai.error) {
+    body.innerHTML = `<p class="empty-note">AI verdict unavailable — ${esc(ai ? ai.error : 'not configured on this deployment')}.</p>`;
+    return;
+  }
+
+  const map = {
+    safe: { icon: '✔', cls: 'clean', title: 'Safe', sub: 'The AI layer found no credible signs of malicious activity for this link.' },
+    caution: { icon: '⚠', cls: 'suspicious', title: 'Caution', sub: 'The AI layer found risk indicators for this link — proceed carefully.' },
+    unsafe: { icon: '⛔', cls: 'malicious', title: 'Unsafe', sub: 'The AI layer found strong indicators that this link is malicious. Do not open it.' },
+  };
+  const v = map[ai.verdict] || map.caution;
+
+  if (typeof ai.confidence === 'number') {
+    confChip.textContent = `AI confidence ${Math.round(ai.confidence * 100)}%`;
+    confChip.className = `chip ${ai.confidence >= 0.6 ? 'cyan' : ''}`;
+    confChip.hidden = false;
+  }
+
+  const riskPct = ai.riskScore === null || ai.riskScore === undefined ? null : Math.round(ai.riskScore * 100);
+  const riskMeter =
+    riskPct === null
+      ? ''
+      : `
+    <div class="section-label">Risk level — ${riskPct}%</div>
+    <div class="risk-meter" role="img" aria-label="Risk level ${riskPct} percent">
+      <i class="risk-marker" style="left:${riskPct}%"></i>
+    </div>
+    <div class="risk-scale"><span>minimal</span><span>low</span><span>moderate</span><span>high</span><span>severe</span></div>`;
+
+  const factors = Array.isArray(ai.factors) ? ai.factors : [];
+  const riskFactors = factors.filter((f) => f.value >= 0.35);
+  const clearFactors = factors.filter((f) => f.value < 0.35);
+
+  const factorsBlock = factors.length
+    ? `
+    <div class="section-label">AI risk assessment</div>
+    ${
+      riskFactors.length
+        ? `<div class="factor-list">${riskFactors
+            .map(
+              (f) => `<div class="factor-row">
+                <span class="chip ${f.value >= 0.6 ? 'red' : 'amber'}">${f.value >= 0.6 ? '⛔' : '⚠'} ${esc(f.name)}</span>
+                <span class="factor-bar"><i style="width:${Math.round(f.value * 100)}%"></i></span>
+                <span class="factor-val mono">${Math.round(f.value * 100)}%</span>
+              </div>`
+            )
+            .join('')}</div>`
+        : '<p class="empty-note">No risk indicators crossed the AI layer’s threshold.</p>'
+    }
+    ${
+      clearFactors.length
+        ? `<div class="tag-cloud" style="margin-top:10px">${clearFactors.map((f) => `<span class="chip green" title="no finding">✓ ${esc(f.name)}</span>`).join('')}</div>`
+        : ''
+    }`
+    : '';
+
+  body.innerHTML = `
+    <div class="verdict-hero ${v.cls}">
+      <div class="verdict-icon">${v.icon}</div>
+      <div>
+        <div class="verdict-title">${esc(v.title)}</div>
+        <div class="verdict-sub">${esc(v.sub)}${ai.adjusted ? ' · Verdict raised after cross-checking engine results.' : ''}</div>
+      </div>
+    </div>
+    ${riskMeter}
+    ${factorsBlock}
+    <p class="muted small" style="margin:14px 0 0">The AI verdict is an advisory layer over the scan report — always weigh it together with the engine results below.</p>
+  `;
+}
+
 /* ---------------------------- verdict card ---------------------------- */
 
 function renderVerdict(vt) {
   const body = $('#verdictBody');
   if (!vt || vt.error) {
-    body.innerHTML = `<div class="notice amber"><strong>VirusTotal unavailable.</strong> ${esc(vt ? vt.error : 'no data')}</div>`;
-    $('#vtReportLink').hidden = true;
+    body.innerHTML = `<div class="notice amber"><strong>Security engines unavailable.</strong> ${esc(vt ? vt.error : 'no data')}</div>`;
     return;
   }
 
@@ -170,12 +231,11 @@ function renderVerdict(vt) {
   const total = Object.values(vt.stats).reduce((a, b) => a + b, 0);
   const pct = (n) => (total ? Math.round((n / total) * 100) : 0);
   const rep = vt.reputation;
-  const repCls = rep === null ? 'chip' : rep < 0 ? 'chip red' : rep > 0 ? 'chip green' : 'chip';
   const flagged = vt.engines.filter((e) => e.category === 'malicious' || e.category === 'suspicious');
 
-  const catChips = Object.entries(vt.categories || {})
+  const catChips = [...new Set(Object.values(vt.categories || {}))]
     .slice(0, 8)
-    .map(([vendor, cat]) => `<span class="chip" title="${esc(vendor)}: ${esc(cat)}">${esc(cat)}</span>`)
+    .map((cat) => `<span class="chip">${esc(cat)}</span>`)
     .join(' ');
 
   body.innerHTML = `
@@ -183,7 +243,7 @@ function renderVerdict(vt) {
       <div class="verdict-icon">${v.icon}</div>
       <div>
         <div class="verdict-title">${esc(v.title)}</div>
-        <div class="verdict-sub">${esc(v.sub)}${vt.submitted ? ' · URL was just submitted to VT — results may still be partial.' : ''}</div>
+        <div class="verdict-sub">${esc(v.sub)}${vt.submitted ? ' · URL was just submitted for analysis — results may still be partial.' : ''}</div>
       </div>
     </div>
     <div class="stats-row">
@@ -230,12 +290,6 @@ function renderVerdict(vt) {
       });
     })
   );
-
-  const link = $('#vtReportLink');
-  if (vt.reportUrl) {
-    link.href = vt.reportUrl;
-    link.hidden = false;
-  }
 }
 
 /* ---------------------------- target summary ---------------------------- */
@@ -250,16 +304,23 @@ function renderTargetSummary(trace) {
   const final = trace.hops[trace.hops.length - 1] || {};
   const redirectCount = Math.max(0, trace.hops.filter((h) => h.redirectTo).length);
   const servers = [...new Set(trace.hops.map((h) => h.server).filter(Boolean))].join(', ') || '—';
+  const page = final.page || {};
   const rows = [
     ['Start URL', trace.startUrl],
-    ['Redirect hops', String(redirectCount)],
+    ['Redirect hops', `${redirectCount} (${trace.distinctHosts} host${trace.distinctHosts === 1 ? '' : 's'})`],
     ['Final URL', final.url || '—'],
     ['Final status', final.status ? `${final.status} ${final.statusText || ''}`.trim() : final.error || '—'],
     ['Resolved IP', first.ip || '—'],
     ['Servers', servers],
     ['Content type', final.contentType || '—'],
   ];
+  if (trace.totalMs) rows.push(['Total time', `${trace.totalMs} ms`]);
   if (trace.privateDowngrade) rows.push(['⚠ TLS', 'HTTPS → HTTP downgrade detected in the chain']);
+  if (trace.crossDomainHops > 0) rows.push(['Cross-domain redirects', String(trace.crossDomainHops)]);
+  if (trace.usesIpHost) rows.push(['⚠ IP-address host', 'The chain navigates to a raw IP address']);
+  if (trace.idnHomograph) rows.push(['⚠ Punycode host', 'IDN/punycode domain — possible homograph attack']);
+  if (page.hasPasswordInput) rows.push(['⚠ Password form', 'Final page contains a password login form']);
+  if (page.metaRefreshTarget) rows.push(['⚠ Client-side redirect', page.metaRefreshTarget]);
   body.innerHTML = `
     <dl class="meta-list">
       ${rows.map(([k, v]) => `<div class="meta-row"><dt>${esc(k)}</dt><dd class="mono">${esc(v)}</dd></div>`).join('')}
@@ -287,6 +348,10 @@ function renderPathDiagram(trace) {
     .map((h, i) => {
       const isLast = i === trace.hops.length - 1 && !h.redirectTo;
       const secureChip = `<span class="chip ${h.secure ? 'green' : 'amber'}">${h.secure ? '🔒 https' : '⚠ http'}</span>`;
+      const extra = [];
+      if (h.isIpHost) extra.push('<span class="chip amber">IP host</span>');
+      if (h.page && h.page.hasPasswordInput) extra.push('<span class="chip red">password form</span>');
+      if (h.page && h.page.metaRefreshTarget) extra.push('<span class="chip amber">meta-refresh</span>');
       return `
       <div class="path-node">
         <div class="path-rail">
@@ -295,7 +360,7 @@ function renderPathDiagram(trace) {
         </div>
         <div class="path-body">
           <div class="path-url">${esc(h.url)}</div>
-          <div class="path-status">${statusChip(h)} ${secureChip} ${h.server ? `<span class="chip">${esc(h.server)}</span>` : ''} ${h.ms ? `<span class="chip">${h.ms} ms</span>` : ''}</div>
+          <div class="path-status">${statusChip(h)} ${secureChip} ${h.server ? `<span class="chip">${esc(h.server)}</span>` : ''} ${h.ms ? `<span class="chip">${h.ms} ms</span>` : ''} ${extra.join('')}</div>
         </div>
       </div>`;
     })
@@ -316,6 +381,7 @@ class TracePlayer {
     this.runId = 0;
     this.playing = false;
     this.speed = 1;
+    this._justJumped = false;
     this.build();
   }
 
@@ -423,6 +489,9 @@ class TracePlayer {
     if (h.contentType) meta.push(`<span class="chip">${esc(h.contentType)}</span>`);
     if (h.ms) meta.push(`<span class="chip">${h.ms} ms</span>`);
     if (h.secure === false) meta.push('<span class="chip amber">⚠ insecure (http)</span>');
+    if (h.isIpHost) meta.push('<span class="chip amber">raw IP address host</span>');
+    if (h.page && h.page.hasPasswordInput) meta.push('<span class="chip red">password login form</span>');
+    if (h.page && h.page.metaRefreshTarget) meta.push('<span class="chip amber">client-side redirect (meta-refresh)</span>');
 
     if (h.error) {
       return `
@@ -682,8 +751,7 @@ async function scanImage() {
   }
   setBusy($('#imageScanBtn'), true, 'Analyzing…');
   $('#imageResults').hidden = true;
-  $('#imageKeyWarning').hidden = CONFIG.googleVision;
-  setStatus('#imageStatus', 'Running PhotoScan (VLM) + Google Vision web detection…');
+  setStatus('#imageStatus', 'Running image analysis and web-presence search…');
 
   try {
     const r = await fetch('/api/scan/image', {
@@ -715,22 +783,20 @@ function renderImageResults(data, imgSrc) {
       </div>
     </div>`;
 
-  renderPhotoscan(data.photoscan);
-  renderVision(data.vision);
+  renderAnalysis(data.analysis);
+  renderVision(data.web);
   $('#imageResults').hidden = false;
   $('#imageResults').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-/* ---------------------------- photoscan card ---------------------------- */
+/* ---------------------------- analysis card ---------------------------- */
 
-function renderPhotoscan(ps) {
-  const body = $('#photoscanBody');
+function renderAnalysis(ps) {
+  const body = $('#analysisBody');
   if (!ps || ps.error) {
-    body.innerHTML = `<div class="notice amber"><strong>PhotoScan unavailable.</strong> ${esc(ps ? ps.error : 'no data')}</div>`;
-    $('#psModel').textContent = '';
+    body.innerHTML = `<div class="notice amber"><strong>Image analysis unavailable.</strong> ${esc(ps ? ps.error : 'no data')}</div>`;
     return;
   }
-  $('#psModel').textContent = ps.model || '';
 
   const rating = String(ps.safety.rating || 'unknown').toLowerCase();
   const badge = { safe: '✔ Safe', suspicious: '⚠ Suspicious', unsafe: '⛔ Unsafe' }[rating] || '? Unknown';
@@ -770,12 +836,12 @@ function renderPhotoscan(ps) {
   `;
 }
 
-/* ---------------------------- vision card ---------------------------- */
+/* ---------------------------- web presence card ---------------------------- */
 
 function renderVision(v) {
   const body = $('#visionBody');
   if (!v || v.error) {
-    body.innerHTML = `<div class="notice amber"><strong>Google Vision unavailable.</strong> ${esc(v ? v.error : 'no data')}</div>`;
+    body.innerHTML = `<div class="notice amber"><strong>Web-presence search unavailable.</strong> ${esc(v ? v.error : 'no data')}</div>`;
     return;
   }
 
