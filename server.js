@@ -6,8 +6,8 @@
  * Endpoints:
  *   GET  /api/health      — liveness probe
  *   GET  /api/config       — which capabilities are configured (generic flags, never leaks providers)
- *   POST /api/scan/url     — { url } -> engine verdict + traced redirect path + AI safety verdict
- *   POST /api/scan/image   — { image, prompt? } (data URL / base64 / image URL) -> AI analysis + web presence
+ *   POST /api/scan/url     — { url } -> engine verdict + traced redirect path + web results + AI safety verdict
+ *   POST /api/scan/image   — { image, prompt? } (data URL / base64 / image URL) -> AI analysis + reverse-image search
  *
  * NOTE: messages returned to clients never name third-party providers — the UI stays white-labeled.
  *       Provider details are only written to server logs (deployer-facing) and the README.
@@ -52,9 +52,13 @@ const UA =
 
 const CONFIG = {
   vtKey: process.env.VT_API_KEY || '',
-  visionKey: process.env.GOOGLE_VISION_API_KEY || '',
-  gcpProject: process.env.GOOGLE_PROJECT_ID || '',
-  visionUrl: process.env.VISION_URL || 'https://vision.googleapis.com/v1/images:annotate',
+  bdKey: process.env.BRIGHTDATA_API_KEY || process.env.BRIGHTDATA_API_TOKEN || '',
+  bdZone: process.env.BRIGHTDATA_SERP_ZONE || 'serp_api1',
+  // full proxy string for Lens file uploads: user:pass@host:port (optional)
+  bdProxy: process.env.BRIGHTDATA_PROXY || '',
+  // endpoint override (testing / self-hosted relay); not normally changed
+  bdUrl: process.env.BRIGHTDATA_URL || 'https://ub.api.brightdata.com/request',
+  bdLensUploadUrl: process.env.BRIGHTDATA_LENS_URL || 'https://lens.google.com/v3/upload',
   aiKey: process.env.TYPESAFE_API_KEY || process.env.JEVAI_API_KEY || '',
   aiModel: process.env.JEVAI_MODEL || 'jev-latest',
   aiUrl: (process.env.JEVAI_URL || 'https://api.typesafe.ai/v1/systemone').replace(/\/+$/, ''),
@@ -413,116 +417,146 @@ async function vtScanUrl(url) {
 }
 
 // ---------------------------------------------------------------------------
-// image web-presence search (provider: Google Cloud Vision WEB_DETECTION — never named to clients)
+// web search & reverse-image search (provider: Bright Data SERP API — never named to clients)
+//   - Google Lens upload-by-URL  → exact + visual matches for a remote image URL
+//   - Google Lens upload-by-file → same, for locally uploaded images (via the
+//     provider's proxy network — needs optional proxy credentials)
+//   - Google web search          → what the web says about a scanned domain
+// Free tier: 5,000 requests/month; each call costs 1 request.
 // ---------------------------------------------------------------------------
 
-// Map the provider's machine-readable denial reason codes to specific, white-labeled
-// client guidance (no provider names — visitors never learn the backend). The exact
-// code + raw provider message go to server logs for the deployer, and the README's
-// key-checklist table maps each reason code to the exact console click-path.
-const VISION_DENIAL_REASONS = {
-  SERVICE_DISABLED:
-    'Web-presence search unavailable — the required service is not enabled for this key’s project (reason: SERVICE_DISABLED). Enable it in your cloud console — APIs & Services → Library → enable the service for this key’s project — then redeploy. See the README key checklist.',
-  API_TARGET_BLOCKED:
-    'Web-presence search unavailable — the key is restricted to other services (reason: API_TARGET_BLOCKED). Add this service to the key’s allowed-API list — APIs & Services → Credentials → key → restrictions — or remove the restriction, then redeploy. See the README key checklist.',
-  API_KEY_INVALID:
-    'Web-presence search unavailable — the key is invalid (reason: API_KEY_INVALID). Re-copy it from your cloud console into the environment variable and redeploy.',
-  API_KEY_SERVICE_BLOCKED:
-    'Web-presence search unavailable — this key is not allowed to call the required service (reason: API_KEY_SERVICE_BLOCKED). Check the key’s restrictions in your cloud console. See the README key checklist.',
-  IP_BLOCKED:
-    'Web-presence search unavailable — the key only accepts specific IP addresses (reason: IP_BLOCKED). Add this deployment’s egress IPs to the allowlist, or lift the IP restriction, then redeploy. See the README key checklist.',
-  REFERER_BLOCKED:
-    'Web-presence search unavailable — the key uses HTTP-referrer restrictions (reason: REFERER_BLOCKED), which never work for server-side calls because no referrer is sent. Remove the referrer restriction, then redeploy. See the README key checklist.',
-  CLIENT_IP_BLOCKED:
-    'Web-presence search unavailable — the caller IP was blocked by the key’s restrictions (reason: CLIENT_IP_BLOCKED). Add this deployment’s egress IPs to the key’s allowlist, then redeploy. See the README key checklist.',
-  PROJECT_BLOCKED:
-    'Web-presence search unavailable — the key’s project is blocked, likely a billing or policy issue (reason: PROJECT_BLOCKED). Check the project’s billing status in your cloud console.',
-  USER_PROJECT_DENIED:
-    'Web-presence search unavailable — the configured project override was refused for this key (reason: USER_PROJECT_DENIED). Make sure the project matches the key, or unset the project override. See the README key checklist.',
-};
+const BD_SEARCH_TIMEOUT_MS = 60000;
 
-async function parseVisionError(res) {
-  const json = await res.json().catch(() => null);
-  const err = (json && json.error) || {};
-  const info = (Array.isArray(err.details) ? err.details : []).find((d) => d && typeof d.reason === 'string') || {};
-  return { http: res.status, status: err.status || '', reason: info.reason || '', message: err.message || '' };
-}
-
-function visionDenialError(diag) {
-  // deployer-facing log — full detail including the raw provider message.
-  // The README's key-checklist table maps each reason code to its exact fix.
-  console.error(`[web-presence] denied: HTTP ${diag.http} status=${diag.status} reason=${diag.reason || 'n/a'} message="${diag.message}"`);
-  const clientMsg =
-    VISION_DENIAL_REASONS[diag.reason] ||
-    `Web-presence search unavailable — the configured credentials were denied (reason: ${diag.reason || 'unknown'}). Enable the required service for the key’s project and check the key’s restrictions, then redeploy. See the README key checklist.`;
-  return httpError(503, clientMsg);
-}
-
-async function visionScan(b64) {
-  if (!CONFIG.visionKey) throw httpError(503, 'Web-presence search is not configured on this deployment');
-
-  const body = JSON.stringify({
-    requests: [
-      {
-        image: { content: b64 },
-        features: [{ type: 'WEB_DETECTION', maxResults: 10 }],
-      },
-    ],
-  });
-
-  // Two equivalent auth transports (header / query param). If the first is denied
-  // we retry with the second — protects against middleware that strips custom headers.
-  const attempts = [
+async function bdSerpRequest(targetUrl, ms = BD_SEARCH_TIMEOUT_MS) {
+  if (!CONFIG.bdKey) throw httpError(503, 'Web search is not configured on this deployment');
+  const res = await fetchTimeout(
+    CONFIG.bdUrl,
     {
-      url: CONFIG.visionUrl,
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': CONFIG.visionKey,
-        ...(CONFIG.gcpProject ? { 'x-goog-user-project': CONFIG.gcpProject } : {}),
-      },
+      method: 'POST',
+      headers: { authorization: `Bearer ${CONFIG.bdKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ zone: CONFIG.bdZone, url: targetUrl, format: 'json' }),
     },
-    {
-      url: `${CONFIG.visionUrl}${CONFIG.visionUrl.includes('?') ? '&' : '?'}key=${encodeURIComponent(CONFIG.visionKey)}`,
-      headers: { 'content-type': 'application/json' },
-    },
-  ];
+    ms
+  ).catch(() => null);
 
-  let lastDiag = null;
-  for (let i = 0; i < attempts.length; i++) {
-    const res = await fetch(attempts[i].url, { method: 'POST', headers: attempts[i].headers, body }).catch(() => null);
-    if (!res) throw httpError(502, 'Web-presence search failed (service unreachable)');
+  if (!res) throw httpError(502, 'Web search failed (service unreachable or timed out)');
+  const text = await res.text().catch(() => '');
 
-    if (res.ok) {
-      const json = await res.json().catch(() => null);
-      const r = (json && json.responses && json.responses[0]) || {};
-      if (r.error) {
-        console.error('[web-presence] response error:', r.error.message);
-        throw httpError(502, 'Web-presence search failed');
-      }
-      const w = r.webDetection || {};
-      return {
-        bestGuessLabels: (w.bestGuessLabels || []).map((x) => x.label).filter(Boolean),
-        webEntities: (w.webEntities || [])
-          .map((e) => ({ description: e.description || '', score: e.score || 0 }))
-          .filter((e) => e.description),
-        fullMatches: (w.fullMatchingImages || []).map((x) => x.url),
-        partialMatches: (w.partialMatchingImages || []).map((x) => x.url),
-        pages: (w.pagesWithMatchingImages || []).map((p) => ({ url: p.url, title: p.pageTitle || '' })),
-        visuallySimilar: (w.visuallySimilarImages || []).map((x) => x.url),
-      };
-    }
-
-    lastDiag = await parseVisionError(res);
-
-    if (res.status === 429) {
-      console.error('[web-presence] rate limited');
-      throw httpError(429, 'Web-presence search is busy — wait a moment and try again');
-    }
-    // credential denials: retry once with the alternate transport, then report
-    if ([400, 401, 403].includes(res.status) && i < attempts.length - 1) continue;
-    throw visionDenialError(lastDiag);
+  if (!res.ok) {
+    // deployer-facing log with the raw provider message; client gets white-labeled guidance
+    console.error(`[web-search] error: HTTP ${res.status} ${text.slice(0, 300)}`);
+    if (res.status === 401 || res.status === 403)
+      throw httpError(503, 'Web search credentials were rejected — re-copy the API key from your account settings into the environment variable and redeploy. See the README web-search checklist.');
+    if (res.status === 429 || res.status === 402)
+      throw httpError(429, 'Web search quota or rate limit reached — try again later (free tier: 5,000 requests/month)');
+    if (/zone/i.test(text))
+      throw httpError(
+        503,
+        `Web search is misconfigured — the server’s SERP zone wasn’t found. Create a SERP API zone named “${CONFIG.bdZone}” in your account control panel (see the README web-search checklist) and redeploy.`
+      );
+    throw httpError(502, 'Web search failed');
   }
-  throw visionDenialError(lastDiag);
+
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* raw HTML — some zones are not parsed; surface below */
+  }
+  if (json === null || typeof json !== 'object') {
+    console.error('[web-search] unexpected response format:', String(text).slice(0, 200));
+    throw httpError(502, 'Web search returned an unexpected format — make sure the zone is a SERP API zone with parsed output enabled (see the README web-search checklist)');
+  }
+  return json;
+}
+
+// normalize a Lens response into a stable shape for the UI
+function normalizeLens(json) {
+  if (!json || typeof json !== 'object') return { available: false, exactMatches: [], visualMatches: [] };
+  const clean = (arr) =>
+    (Array.isArray(arr) ? arr : [])
+      .map((m) => ({
+        title: typeof m.title === 'string' ? m.title : '',
+        link: typeof m.link === 'string' ? m.link : '',
+        source: typeof m.source === 'string' ? m.source : '',
+        image: typeof m.image === 'string' ? m.image : typeof m.image_base64 === 'string' ? m.image_base64 : typeof m.image_url === 'string' ? m.image_url : '',
+        rank: typeof m.rank === 'number' ? m.rank : null,
+      }))
+      .filter((m) => m.title || m.link);
+  return {
+    available: true,
+    exactMatches: clean(json.exact_matches).slice(0, 12),
+    visualMatches: clean(json.images).slice(0, 12),
+  };
+}
+
+async function lensByUrl(imageUrl) {
+  const json = await bdSerpRequest(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(imageUrl)}`);
+  return normalizeLens(json);
+}
+
+// Lens upload for locally-uploaded images — goes through the provider's proxy
+// network (multipart POST with the image under the "encoded_image" field).
+// Requires BRIGHTDATA_PROXY (user:pass@host:port) — see README.
+async function lensByUpload(buf, mime) {
+  if (!CONFIG.bdProxy) {
+    throw httpError(
+      503,
+      'Web-presence search for uploaded files isn’t configured on this deployment. Paste a public image URL instead (it will be searched automatically), or configure the optional upload credentials — see the README web-search checklist.'
+    );
+  }
+  let ProxyAgent;
+  try {
+    ({ ProxyAgent } = require('undici'));
+  } catch {
+    throw httpError(503, 'Web-presence upload search is unavailable on this deployment (missing dependency)');
+  }
+  let proxyUrl = CONFIG.bdProxy;
+  if (!/^[a-z]+:\/\//i.test(proxyUrl)) proxyUrl = `http://${proxyUrl}`;
+
+  const form = new FormData();
+  form.append('encoded_image', new Blob([buf], { type: mime || 'image/png' }), 'image.' + (String(mime || 'image/png').split('/')[1] || 'png'));
+
+  const res = await fetchTimeout(
+    CONFIG.bdLensUploadUrl,
+    { method: 'POST', body: form, dispatcher: new ProxyAgent(proxyUrl) },
+    BD_SEARCH_TIMEOUT_MS
+  ).catch((e) => {
+    console.error('[web-search] lens upload error:', e && e.message);
+    return null;
+  });
+  if (!res) throw httpError(502, 'Web-presence search failed (upload service unreachable)');
+  const text = await res.text().catch(() => '');
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  if (!res.ok || !json || typeof json !== 'object') {
+    console.error(`[web-search] lens upload denied: HTTP ${res.status} ${text.slice(0, 300)}`);
+    throw httpError(502, 'Web-presence search failed — check the upload credentials (see the README web-search checklist)');
+  }
+  return normalizeLens(json);
+}
+
+// What the web says about a scanned domain — top organic search results.
+async function domainWebResults(hostname) {
+  const json = await bdSerpRequest(`https://www.google.com/search?q=${encodeURIComponent(hostname)}&num=10`);
+  const organic = (Array.isArray(json.organic) ? json.organic : [])
+    .map((o) => ({
+      title: typeof o.title === 'string' ? o.title : '',
+      link: typeof o.link === 'string' ? o.link : '',
+      source: typeof o.source === 'string' && o.source ? o.source : typeof o.display_link === 'string' ? o.display_link : '',
+      description: typeof o.description === 'string' ? o.description : '',
+      rank: typeof o.rank === 'number' ? o.rank : null,
+    }))
+    .filter((o) => o.title || o.link);
+  return {
+    available: true,
+    results: organic.slice(0, 8),
+    resultCount: (json.general && json.general.results_cnt) || organic.length,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -613,6 +647,7 @@ const AI_FACTORS = [
   { key: 'obfuscated_url', name: 'Obfuscated URL structure' },
   { key: 'insecure_transport', name: 'Insecure (HTTP) transport' },
   { key: 'suspicious_content', name: 'Suspicious page content' },
+  { key: 'poor_web_reputation', name: 'Poor web reputation' },
 ];
 
 async function jevAsk(stateStr, questions) {
@@ -648,7 +683,7 @@ async function jevAsk(stateStr, questions) {
   return res.json().catch(() => null);
 }
 
-async function aiVerdictScan(urlHref, trace, engines) {
+async function aiVerdictScan(urlHref, trace, engines, web) {
   if (!CONFIG.aiKey) return { error: 'AI verdict is not configured on this deployment' };
 
   const hops = (trace && trace.hops) || [];
@@ -664,6 +699,13 @@ async function aiVerdictScan(urlHref, trace, engines) {
   const state = {
     kind: 'link-safety scan report',
     scannedUrl: urlHref,
+    webResults:
+      web && !web.error
+        ? {
+            resultCount: web.resultCount,
+            topResults: web.results.slice(0, 6).map((r) => ({ title: r.title, source: r.source, description: r.description.slice(0, 200) })),
+          }
+        : { unavailable: true, reason: (web && web.error) || null },
     redirectTrace: {
       hopCount: trace && trace.hopCount,
       distinctHosts: trace && trace.distinctHosts,
@@ -732,6 +774,7 @@ async function aiVerdictScan(urlHref, trace, engines) {
     },
     insecure_transport: { type: 'noul', instructions: 'Part or all of the navigation happens over plain HTTP where HTTPS should be used, or HTTPS is downgraded mid-chain' },
     suspicious_content: { type: 'noul', instructions: 'The final page title, description, or password-form signals suggest phishing, credential harvesting, scams, or other harmful content' },
+    poor_web_reputation: { type: 'noul', instructions: 'Independent web search results about this domain suggest scams, fraud, malware, spam, or a flood of user complaints' },
   };
 
   const json = await jevAsk(JSON.stringify(state), questions);
@@ -796,7 +839,8 @@ app.get('/api/config', (req, res) =>
     aiVerdict: Boolean(CONFIG.aiKey),
     securityEngines: Boolean(CONFIG.vtKey),
     imageAnalysis: true,
-    imageWeb: Boolean(CONFIG.visionKey),
+    webSearch: Boolean(CONFIG.bdKey),
+    lensUpload: Boolean(CONFIG.bdProxy),
     maxUploadMb: MAX_BODY_MB,
     maxHops: MAX_HOPS,
   })
@@ -806,14 +850,15 @@ app.post(
   '/api/scan/url',
   wrap(async (req, res) => {
     const url = normalizeInputUrl(req.body && req.body.url);
-    const [traceR, enginesR] = await Promise.allSettled([traceUrl(url), vtScanUrl(url)]);
+    const [traceR, enginesR, webR] = await Promise.allSettled([traceUrl(url), vtScanUrl(url), domainWebResults(url.hostname)]);
     const trace = traceR.status === 'fulfilled' ? traceR.value : { error: (traceR.reason && traceR.reason.message) || 'Trace failed', hops: [] };
     const engines = enginesR.status === 'fulfilled' ? enginesR.value : { error: (enginesR.reason && enginesR.reason.message) || 'Security engine scan failed' };
+    const web = webR.status === 'fulfilled' ? webR.value : { error: (webR.reason && webR.reason.message) || 'Web search failed' };
 
     let ai = { error: 'AI verdict is not configured on this deployment' };
     if (CONFIG.aiKey) {
       try {
-        ai = await aiVerdictScan(url.href, trace, engines);
+        ai = await aiVerdictScan(url.href, trace, engines, web);
       } catch (e) {
         ai = { error: (e && e.message) || 'AI verdict failed' };
       }
@@ -824,6 +869,7 @@ app.post(
       scannedAt: new Date().toISOString(),
       trace,
       engines,
+      web,
       ai,
     });
   })
@@ -893,7 +939,13 @@ app.post(
 
     const [analysisR, webR] = await Promise.allSettled([
       photoscanScan(dataUrl, typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt : undefined),
-      visionScan(b64),
+      // reverse-image search: remote URL via Lens upload-by-URL; local upload via the
+      // provider proxy (only if configured) — otherwise a clear, actionable notice
+      sourceUrl
+        ? lensByUrl(sourceUrl)
+        : CONFIG.bdKey
+          ? lensByUpload(Buffer.from(b64, 'base64'), mime)
+          : Promise.resolve({ available: false, error: 'Web search is not configured on this deployment' }),
     ]);
 
     res.json({
@@ -919,11 +971,9 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`TraceLens listening on port ${PORT}`);
   console.log(`  VirusTotal: ${CONFIG.vtKey ? 'configured' : 'NOT configured (set VT_API_KEY)'}`);
-  console.log(
-    `  Google Vision: ${CONFIG.visionKey ? 'configured' : 'NOT configured (set GOOGLE_VISION_API_KEY)'}${
-      CONFIG.gcpProject ? ` (project: ${CONFIG.gcpProject})` : ''
-    }`
-  );
+  console.log(`  Web search (Bright Data): ${CONFIG.bdKey ? `configured (zone: ${CONFIG.bdZone})` : 'NOT configured (set BRIGHTDATA_API_KEY)'}`);
+  if (CONFIG.bdKey)
+    console.log(`  Lens uploads (proxy): ${CONFIG.bdProxy ? 'configured' : 'NOT configured (set BRIGHTDATA_PROXY=user:pass@host:port for uploaded-image reverse search)'}`);
   console.log(`  AI verdict (Jev): ${CONFIG.aiKey ? 'configured' : 'NOT configured (set TYPESAFE_API_KEY)'}`);
   console.log(`  PhotoScan: ${CONFIG.photoscanUrl}`);
 });

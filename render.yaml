@@ -15,11 +15,17 @@ services:
       # sync:false keeps their values out of your repo.
       - key: VT_API_KEY
         sync: false
-      - key: GOOGLE_VISION_API_KEY
+      - key: BRIGHTDATA_API_KEY
         sync: false
       - key: TYPESAFE_API_KEY
         sync: false
+      # Optional — Bright Data proxy for reverse-image search on uploaded files
+      # (format: user:pass@host:port — see README "Web search setup")
+      - key: BRIGHTDATA_PROXY
+        sync: false
       # Optional tuning:
+      - key: BRIGHTDATA_SERP_ZONE
+        value: serp_api1
       - key: PHOTOSCAN_URL
         value: https://photoscan-2j9p.zai-ai.site
       - key: MAX_UPLOAD_MB

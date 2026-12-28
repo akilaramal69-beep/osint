@@ -1,6 +1,6 @@
 # TraceLens 🔍
 
-**OSINT toolkit for links & images** — check whether a URL is safe with 70+ security engines and an independent **AI safety verdict**, trace its real redirect path like a browser and replay every hop as an animation, and run image intelligence (OCR, objects, safety, web presence).
+**OSINT toolkit for links & images** — check whether a URL is safe with 70+ security engines and an independent **AI safety verdict**, trace its real redirect path like a browser and replay every hop as an animation, see **what the web says** about the domain, and run image intelligence (OCR, objects, safety, reverse-image search).
 
 ![TraceLens](https://img.shields.io/badge/stack-Node.js%20%2B%20Express-339933) ![UI](https://img.shields.io/badge/UI-vanilla%20JS%20%2B%20CSS-22d3ee) ![Deploy](https://img.shields.io/badge/deploy-Render%20free%20tier-8b5cf6)
 
@@ -11,15 +11,16 @@
 ## Features
 
 ### 🔗 Link Scanner
-- **AI safety verdict** — an independent AI layer reads the full scan report (trace, engine results, page signals) and returns a **Safe / Caution / Unsafe** verdict with a confidence score, a 5-level risk meter, and per-factor findings (flagged engines, cross-domain redirects, lookalike domains, obfuscated URLs, insecure transport, suspicious content). A code guardrail ensures the AI can never under-call a URL that many engines flagged.
+- **AI safety verdict** — an independent AI layer reads the full scan report (trace, engine results, page signals, web results) and returns a **Safe / Caution / Unsafe** verdict with a confidence score, a 5-level risk meter, and per-factor findings (flagged engines, cross-domain redirects, lookalike domains, obfuscated URLs, insecure transport, suspicious content, poor web reputation). A code guardrail ensures the AI can never under-call a URL that many engines flagged.
 - **Security engine verdict** — 70+ AV engines: malicious/suspicious/harmless counts, community reputation, per-engine results with an "only flagged" filter.
+- **What the web says** — live web-search results for the scanned domain (top pages, sources, snippets), so you can see reputation, complaints and context at a glance. The AI verdict also weighs this ("Poor web reputation" factor).
 - **Redirect-path tracing** — the server follows the URL hop-by-hop (DNS → status code → `Location` header → final page), collecting IP, server software, content type, TLS state and page metadata. The tracer also detects **password login forms** (credential-harvesting signal), **client-side meta-refresh redirects**, **raw-IP hosts**, **punycode/IDN homograph domains**, **cross-domain redirect counts**, and HTTPS downgrades.
 - **Animated browser replay** — a lightweight built-in browser mockup plays the traced path back to you: typewriter URL bar, loading progress, redirect arrows, and a slide for every hop. Play / pause / step / jump to any hop, adjustable speed (0.5×–4×).
 - **Path diagram** — a static vertical map of the whole chain for at-a-glance review.
 
 ### 🖼 Image Scanner
 - **AI image analysis** — scene description, full OCR with per-item locations & notes, object/tag cloud, and a structured safety assessment (violence / adult content / hate symbols / personal data / geolocation risk).
-- **Web presence** — best-guess labels, web entities with relevance scores, pages containing the image, and tabs for exact / partial / visually-similar matches found on the web.
+- **Reverse-image search** — powered by web-scale reverse search: **exact matches** (pages hosting the same image) and **visual matches** (similar images), with thumbnails, sources and links — tabbed for at-a-glance triage. Works with pasted image URLs out of the box; uploaded files are supported too when upload credentials are configured (see *Web search setup*).
 - Accepts **file upload (drag & drop), data URLs (base64 and URL-encoded), raw base64, or a remote image URL**.
 
 ### 🛡 Built-in safety
@@ -43,14 +44,14 @@ The app runs with **zero API keys** — path tracing and the UI work immediately
 | Env var | Where to get it | Free tier |
 |---|---|---|
 | `VT_API_KEY` | [virustotal.com](https://www.virustotal.com/gui/my-api) | 4 lookups/min · 500/day |
-| `GOOGLE_VISION_API_KEY` | [Google Cloud Console](https://console.cloud.google.com/) → enable **Cloud Vision API** → create an API key | 1,000 units/month |
+| `BRIGHTDATA_API_KEY` | [brightdata.com](https://brightdata.com/) → Account Settings → API key — powers **web results**, **reverse-image search** and the AI's web-reputation factor | 5,000 requests/month (credits reset monthly) |
 | `TYPESAFE_API_KEY` | [console.typesafe.ai](https://console.typesafe.ai/home) — powers the AI safety verdict (Jev) | see console |
 | `PHOTOSCAN_URL` | *(optional)* image-analysis endpoint override | defaults to the hosted service |
 
 Run with keys locally:
 
 ```bash
-VT_API_KEY=xxx GOOGLE_VISION_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
+VT_API_KEY=xxx BRIGHTDATA_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
 ```
 
 ### Optional settings
@@ -59,20 +60,21 @@ VT_API_KEY=xxx GOOGLE_VISION_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
 |---|---|---|
 | `PORT` | `3000` | HTTP port (Render sets this automatically) |
 | `JEVAI_MODEL` | `jev-latest` | AI verdict model alias |
-| `GOOGLE_PROJECT_ID` | *(unset)* | Sent as `x-goog-user-project` — set only if your Vision key belongs to a different project/organization than the request context |
-| `VISION_URL` | Google's endpoint | Override the web-presence endpoint (self-hosted proxy, testing) |
+| `BRIGHTDATA_SERP_ZONE` | `serp_api1` | Name of your SERP API zone (see setup below) |
+| `BRIGHTDATA_PROXY` | *(unset)* | `user:pass@host:port` — enables reverse-image search for **uploaded** files (see setup below) |
 | `MAX_UPLOAD_MB` | `15` | Max image size |
 | `TRACE_MAX_HOPS` | `10` | Max redirects followed per trace (capped at 20) |
 | `RATE_LIMIT_PER_MIN` | `40` | API requests per client IP per minute |
 | `PHOTOSCAN_PROMPT` | *(built-in)* | Custom image-analysis prompt |
 
-When a web-presence call is denied, the app logs the exact diagnosis for the deployer, e.g.:
+Every failed web-search call logs the exact diagnosis for the deployer:
 
 ```
-[web-presence] denied: HTTP 403 status=PERMISSION_DENIED reason=SERVICE_DISABLED message="Permission denied on the service."
+[web-search] error: HTTP 401 {"..."}
+[web-search] lens upload denied: HTTP 403 ...
 ```
 
-Match the `reason=` code to the table below for the fix.
+The on-page message stays white-labeled and points the deployer here.
 
 ---
 
@@ -91,8 +93,9 @@ Match the `reason=` code to the table below for the fix.
    | Key | Value |
    |---|---|
    | `VT_API_KEY` | your VirusTotal key |
-   | `GOOGLE_VISION_API_KEY` | your Google Vision key |
+   | `BRIGHTDATA_API_KEY` | your Bright Data API key |
    | `TYPESAFE_API_KEY` | your AI-verdict key |
+   | `BRIGHTDATA_PROXY` | *(optional)* upload credentials — see below |
 
 4. **Create Web Service** → wait for the build → open your `onrender.com` URL. Done.
 
@@ -107,37 +110,45 @@ render blueprint launch  # from the repo root — prompts you for the env keys
 
 The blueprint marks the API keys as `sync: false`, so Render asks for them at launch and never commits them to the repo.
 
-### Google Vision key checklist (fixes "Permission denied on the service")
+### Web search setup (Bright Data)
 
-If the web-presence card reports that credentials were denied, the key is being rejected — **the app now tells you exactly why**. Every failed call writes the precise denial reason to your Render logs (look for `[web-presence] denied:`), and the on-page message names the specific cause. The reasons and their fixes:
+The web features — "What the web says" on the link scanner, reverse-image search on the image scanner, and the AI's web-reputation factor — run on Bright Data's SERP API. The free tier includes **5,000 requests/month** (1 request = 1 credit), and credits reset on the 1st of each month. One URL scan costs 1 request (domain web search); one image scan costs 1 request (reverse-image search).
 
-| Reason (in logs) | Meaning | Fix |
-|---|---|---|
-| `SERVICE_DISABLED` | The **Cloud Vision API is not enabled** for the key's project — the most common cause of "Permission denied on the service" | Console → **APIs & Services → Library → Cloud Vision API → Enable** — and make sure you enable it in **the same project the key belongs to** (check the project dropdown at the top). Then redeploy. |
-| `API_TARGET_BLOCKED` | The key is **API-restricted** and Vision isn't on its allowlist | Console → **APIs & Services → Credentials** → your key → **API restrictions** → add *Cloud Vision API* (or choose "Don't restrict key"). Then redeploy. |
-| `API_KEY_INVALID` | Key typo or deleted | Re-copy the key into the `GOOGLE_VISION_API_KEY` env var. Then redeploy. |
-| `IP_BLOCKED` / `CLIENT_IP_BLOCKED` | Key is restricted to specific IPs | Add the deployment's egress IPs to the allowlist — or remove the IP restriction (Render free-tier IPs aren't static, so removing it is easier). Then redeploy. |
-| `REFERER_BLOCKED` | Key is restricted to HTTP referrers | **Remove referrer restrictions entirely** — server-side calls send no referrer, so they can never match. Then redeploy. |
-| `PROJECT_BLOCKED` | Project blocked (billing/policy) | Console → Billing — make sure the project has billing enabled and isn't suspended. |
-| `USER_PROJECT_DENIED` | The `GOOGLE_PROJECT_ID` you set doesn't accept this key | Fix the project ID or unset `GOOGLE_PROJECT_ID`. |
+**Setup (5 minutes, no credit card):**
 
-Setup checklist from scratch:
+1. Sign up at [brightdata.com](https://brightdata.com/) — the free tier (5,000 credits/month) is available without a card.
+2. **Account Settings → API key** — copy the default key (or create one). It's shown only once.
+3. **Control panel → zones** ([brightdata.com/cp/zones](https://brightdata.com/cp/zones)) → **Add zone** → choose **SERP API**. Name it exactly `serp_api1` (the app's default — or set `BRIGHTDATA_SERP_ZONE` to a different name). Parsed-JSON output is part of the SERP zone type.
+4. Set the env vars on Render → Environment → **Save & Deploy**:
+   - `BRIGHTDATA_API_KEY` — the key from step 2
+   - `BRIGHTDATA_SERP_ZONE` — only if you named your zone something other than `serp_api1`
 
-1. Create/select a project in [Google Cloud Console](https://console.cloud.google.com/) and **enable billing** (required by Vision, even on the free tier).
-2. **APIs & Services → Library → Cloud Vision API → Enable.**
-3. **APIs & Services → Credentials → Create credentials → API key.**
-4. (Recommended) Restrict the key to the Cloud Vision API only — but **never** use HTTP-referrer restrictions, and prefer no IP restrictions for a Render deployment.
-5. Set `GOOGLE_VISION_API_KEY` in Render → Environment → **Save & Deploy** (changing env vars requires a redeploy — changes alone don't restart the service until deployed).
-6. Optional: set `GOOGLE_PROJECT_ID` (the project ID, not the name) if your key belongs to a different project/organization than the request context — it's sent as the `x-goog-user-project` header.
+**Reverse-image search on uploaded files (optional):**
 
-**Verifying the key works** — run this from any terminal; a `200` with JSON (even with warnings) means the key is fine, and any error shows the same reason code the app logs:
+Pasting a public image URL works out of the box — the app asks the search backend to look it up directly. For **uploaded** images there's no public URL, so the file is sent through Bright Data's proxy network instead. To enable it:
+
+1. Open your SERP zone in the control panel → **Access details** — you'll see your proxy username (format `brd-customer-hl_XXXXX-zone-serp_api1`) and password.
+2. Set `BRIGHTDATA_PROXY` to `USERNAME:PASSWORD@brd.superproxy.io:44445` (substitute your values) and redeploy.
+
+Without this, uploaded images still get the full AI content analysis — only the reverse-image search card shows a notice explaining how to enable it (or to paste a URL instead).
+
+**Verifying your key works** — a `200` with JSON means everything is set up:
 
 ```bash
-curl -sS -X POST "https://vision.googleapis.com/v1/images:annotate" \
-  -H "content-type: application/json" \
-  -H "x-goog-api-key: YOUR_KEY" \
-  -d '{"requests":[{"image":{"content":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKsMIQAAAABJRU5ErkJggg=="},"features":[{"type":"WEB_DETECTION","maxResults":1}]}]}'
+curl -sS -X POST "https://ub.api.brightdata.com/request" \
+  -H "Authorization: Bearer YOUR_KEY" -H "Content-Type: application/json" \
+  -d '{"zone":"serp_api1","url":"https://www.google.com/search?q=test","format":"json"}'
 ```
+
+**Common errors** (check Render logs for `[web-search]`):
+
+| On-page symptom / log | Meaning | Fix |
+|---|---|---|
+| `HTTP 401/403` | Wrong or expired API key | Re-copy it from Account Settings → API key and redeploy. |
+| Zone-not-found message | No SERP zone with the configured name | Create the zone (step 3 above), or set `BRIGHTDATA_SERP_ZONE` to match your zone's name. |
+| `HTTP 429/402` | Out of credits or rate limit | Free credits reset monthly; check your balance in the control panel. |
+| "unexpected format" | Zone isn't a SERP zone | Re-create it as a **SERP API** zone type (not a generic proxy/scraper zone). |
+| Upload search unavailable | `BRIGHTDATA_PROXY` missing | Follow the optional proxy setup above. |
 
 ---
 
@@ -163,6 +174,7 @@ Returns:
     ]
   },
   "engines": { "verdict": "clean", "stats": { … }, "reputation": 50, "engines": [ … ] },
+  "web": { "available": true, "resultCount": 42, "results": [ { "title", "link", "source", "description", "rank" } ] },
   "ai": {
     "verdict": "safe",            // safe | caution | unsafe
     "adjusted": false,           // true if the code guardrail raised the verdict
@@ -173,13 +185,13 @@ Returns:
 }
 ```
 
-The AI verdict runs whenever `TYPESAFE_API_KEY` is set — **even without other keys**, it judges from the trace alone.
+The AI verdict runs whenever `TYPESAFE_API_KEY` is set — **even without other keys**, it judges from the trace alone (and weighs web results when they're configured).
 
 ### `POST /api/scan/image`
 ```json
 { "image": "<data URL | base64 | https://…>" }
 ```
-Returns `{ image: { bytes, mime, sourceUrl }, analysis: { description, ocr[], tags[], safety }, web: { bestGuessLabels, webEntities[], pages[], fullMatches[], partialMatches[], visuallySimilar[] } }`.
+Returns `{ image: { bytes, mime, sourceUrl }, analysis: { description, ocr[], tags[], safety }, web: { available, exactMatches[], visualMatches[] } }` — each match: `{ title, link, source, image, rank }`.
 Either engine failing (e.g. missing key) is reported in its own `error` field — the other still runs.
 
 ### Others
@@ -192,8 +204,8 @@ Either engine failing (e.g. missing key) is reported in its own `error` field �
 
 ```
 tracelens/
-├── server.js          # Express server: tracer, engines, AI verdict, image analysis, guards
-├── package.json       # single runtime dep (express)
+├── server.js          # Express server: tracer, engines, web search, AI verdict, guards
+├── package.json       # runtime deps: express, undici (proxy uploads)
 ├── render.yaml        # Render blueprint
 └── public/
     ├── index.html     # UI markup

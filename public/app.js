@@ -16,7 +16,7 @@ const hostOf = (u) => {
 const truncateMiddle = (s, n = 56) =>
   String(s).length <= n ? String(s) : `${String(s).slice(0, n - 18)}…${String(s).slice(-14)}`;
 
-let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, imageWeb: false, maxUploadMb: 15, maxHops: 10 };
+let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, webSearch: false, lensUpload: false, maxUploadMb: 15, maxHops: 10 };
 let lastUrlReport = null;
 let lastImageReport = null;
 let imageDataUrl = null;
@@ -30,9 +30,11 @@ async function init() {
   } catch {
     /* server down — warnings stay hidden */
   }
-  if (!CONFIG.securityEngines || !CONFIG.aiVerdict) $('#urlLimitedWarning').hidden = false;
-  if (!CONFIG.imageWeb) $('#imageKeyWarning').hidden = false;
-  $('#dzHint').textContent = `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — or paste an image URL below`;
+  if (!CONFIG.securityEngines || !CONFIG.aiVerdict || !CONFIG.webSearch) $('#urlLimitedWarning').hidden = false;
+  if (!CONFIG.webSearch) $('#imageKeyWarning').hidden = false;
+  $('#dzHint').textContent = CONFIG.webSearch
+    ? `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — reverse-image search${CONFIG.lensUpload ? ' included' : ' works best when you paste a public image URL'} below`
+    : `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — or paste an image URL below`;
 }
 
 init();
@@ -127,6 +129,7 @@ function renderUrlResults(data) {
   renderAi(data.ai);
   renderVerdict(data.engines);
   renderTargetSummary(data.trace);
+  renderWebResults(data.web);
   const player = new TracePlayer(data.trace, $('#playerMount'));
   player.start();
   renderPathDiagram(data.trace);
@@ -327,6 +330,36 @@ function renderTargetSummary(trace) {
     </dl>
     ${trace.truncated ? '<div class="notice amber"><strong>Redirect limit reached.</strong> The chain was longer than the configured hop limit.</div>' : ''}
   `;
+}
+
+/* ---------------------------- web results (what the web says) ---------------------------- */
+
+function renderWebResults(w) {
+  const body = $('#webResultsBody');
+  const countLabel = $('#webResultsCount');
+  countLabel.textContent = '';
+
+  if (!w || w.error) {
+    body.innerHTML = `<div class="notice amber"><strong>Web results unavailable.</strong> ${esc(w ? w.error : 'no data')}</div>`;
+    return;
+  }
+  if (!w.results || !w.results.length) {
+    body.innerHTML = '<p class="empty-note">No web results found for this domain.</p>';
+    return;
+  }
+  countLabel.textContent = `${w.resultCount || w.results.length} results`;
+  body.innerHTML = w.results
+    .map(
+      (r) => `<a class="web-hit" href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">
+        <span class="web-rank">${r.rank || '·'}</span>
+        <span class="ph-text">
+          <span class="ph-title">${esc(r.title || r.link)}</span>
+          <span class="web-src">${esc(r.source || hostOf(r.link))}</span>
+          ${r.description ? `<span class="web-desc">${esc(truncateMiddle(r.description, 180))}</span>` : ''}
+        </span>
+      </a>`
+    )
+    .join('');
 }
 
 /* ---------------------------- path diagram ---------------------------- */
@@ -784,7 +817,7 @@ function renderImageResults(data, imgSrc) {
     </div>`;
 
   renderAnalysis(data.analysis);
-  renderVision(data.web);
+  renderImageWeb(data.web);
   $('#imageResults').hidden = false;
   $('#imageResults').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -838,74 +871,56 @@ function renderAnalysis(ps) {
 
 /* ---------------------------- web presence card ---------------------------- */
 
-function renderVision(v) {
+function renderImageWeb(w) {
   const body = $('#visionBody');
-  if (!v || v.error) {
-    body.innerHTML = `<div class="notice amber"><strong>Web-presence search unavailable.</strong> ${esc(v ? v.error : 'no data')}</div>`;
+  if (w && w.error) {
+    const msg = w.error;
+    const inner = /^web[- ]presence search|^web search/i.test(msg) ? esc(msg) : `<strong>Web-presence search unavailable.</strong> ${esc(msg)}`;
+    body.innerHTML = `<div class="notice amber">${inner}</div>`;
+    return;
+  }
+  if (!w || !w.available) {
+    body.innerHTML = '<div class="notice amber"><strong>Web-presence search unavailable.</strong> Not configured on this deployment.</div>';
     return;
   }
 
-  const maxScore = Math.max(0.001, ...v.webEntities.map((e) => e.score));
-  const hasAny = v.bestGuessLabels.length || v.webEntities.length || v.pages.length || v.fullMatches.length || v.partialMatches.length || v.visuallySimilar.length;
-  if (!hasAny) {
+  const exact = w.exactMatches || [];
+  const visual = w.visualMatches || [];
+  if (!exact.length && !visual.length) {
     body.innerHTML = '<p class="empty-note">No web references found for this image — it may be rare or original content.</p>';
     return;
   }
 
-  const matchBlock = (urls) =>
-    urls.length
-      ? `<div class="match-grid">${urls
-          .map(
-            (u) => `<a class="match-cell" href="${esc(u)}" target="_blank" rel="noopener noreferrer">
-                <img src="${esc(u)}" alt="" loading="lazy" data-host="${esc(hostOf(u))}" />
-                <span class="m-host">${esc(hostOf(u))}</span>
-              </a>`
-          )
+  const matchBlock = (matches) =>
+    matches.length
+      ? `<div class="lens-grid">${matches
+          .map((m) => {
+            const link = m.link
+              ? `class="lens-card" href="${esc(m.link)}" target="_blank" rel="noopener noreferrer"`
+              : 'class="lens-card nolink" aria-disabled="true"';
+            return `<a ${link}>
+            ${m.image ? `<img src="${esc(m.image)}" alt="" loading="lazy" data-host="${esc(m.source || hostOf(m.link) || 'match')}" />` : `<div class="m-fallback">${esc(m.source || 'match')}</div>`}
+            <span class="lens-text">
+              <span class="lens-title">${esc(m.title || m.link || 'Match')}</span>
+              <span class="m-host">${esc(m.source || hostOf(m.link))}</span>
+            </span>
+          </a>`;
+          })
           .join('')}</div>`
       : '<p class="empty-note">None found.</p>';
 
   body.innerHTML = `
-    ${v.bestGuessLabels.length ? `<div class="section-label">Best guess</div><div class="tag-cloud">${v.bestGuessLabels.map((l) => `<span class="chip green">${esc(l)}</span>`).join('')}</div>` : ''}
-    ${v.webEntities.length ? `<div class="section-label">Web entities</div>${v.webEntities
-      .map(
-        (e) => `<div class="entity-row">
-          <div class="entity-name"><span>${esc(e.description)}</span><span class="entity-score">${e.score.toFixed(2)}</span></div>
-          <div class="entity-bar"><i style="width:${Math.min(100, (e.score / maxScore) * 100)}%"></i></div>
-        </div>`
-      )
-      .join('')}`
-      : ''}
-    ${v.pages.length ? `<div class="section-label">Pages containing this image</div>${v.pages
-      .map(
-        (p) => `<a class="page-hit" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">
-          <img src="https://icons.duckduckgo.com/ip3/${esc(hostOf(p.url))}.ico" alt="" data-hide-on-error="1" />
-          <div class="ph-text">
-            <div class="ph-title">${esc(p.title || p.url)}</div>
-            <div class="ph-url">${esc(p.url)}</div>
-          </div>
-        </a>`
-      )
-      .join('')}`
-      : ''}
-    <div class="section-label">Image matches on the web</div>
     <div class="match-tabs">
-      <button class="f-btn active" data-m="full">Exact matches (${v.fullMatches.length})</button>
-      <button class="f-btn" data-m="partial">Partial matches (${v.partialMatches.length})</button>
-      <button class="f-btn" data-m="similar">Visually similar (${v.visuallySimilar.length})</button>
+      <button class="f-btn ${exact.length ? 'active' : ''}" data-m="exact">Exact matches (${exact.length})</button>
+      <button class="f-btn ${exact.length ? '' : 'active'}" data-m="visual">Visual matches (${visual.length})</button>
     </div>
     <div class="match-panels">
-      <div data-panel="full">${matchBlock(v.fullMatches)}</div>
-      <div data-panel="partial" hidden>${matchBlock(v.partialMatches)}</div>
-      <div data-panel="similar" hidden>${matchBlock(v.visuallySimilar)}</div>
+      <div data-panel="exact" ${exact.length ? '' : 'hidden'}>${matchBlock(exact)}</div>
+      <div data-panel="visual" ${exact.length ? 'hidden' : ''}>${matchBlock(visual)}</div>
     </div>
   `;
 
-  // CSP-safe image fallbacks: broken thumbnails become a hostname label
-  $$('img[data-hide-on-error]', body).forEach((img) => {
-    const hide = () => (img.style.display = 'none');
-    if (img.complete && img.naturalWidth === 0) hide();
-    else img.addEventListener('error', hide);
-  });
+  // CSP-safe fallback for thumbnails that fail to load
   $$('img[data-host]', body).forEach((img) => {
     const fallback = () => {
       const fb = document.createElement('div');
