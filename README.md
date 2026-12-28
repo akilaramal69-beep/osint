@@ -142,7 +142,8 @@ curl -sS -X POST "https://api.apify.com/v2/acts/omkar-cloud~google-reverse-image
 | `HTTP 401/403` | Wrong or expired token | Re-copy it from console.apify.com → Settings → Integrations and redeploy. |
 | `HTTP 402` | Out of usage credit | Top up at [apify.com/pricing](https://apify.com/pricing) or wait for the monthly free-credit reset. |
 | `HTTP 404` | Actor ID override is wrong | Restore the defaults (`omkar-cloud~google-reverse-image-search`, `apify~google-search-scraper`) and redeploy. |
-| Timeout message | The actor queue was busy | Retry — live scraping occasionally takes longer than the wait budget. |
+| `HTTP 400` (rejected run) | The actor rejected the input | This is fixed in the current build (the search actor needs `queries` as a plain string — older builds sent an array). Redeploy the latest zip. If it persists, the `[web-search]` log line shows the exact reason. |
+| `HTTP 408/500` or timeout | Actor run took too long or crashed | Retry — cold-started actors can take a couple of minutes; the wait budget is ~4.8 minutes. |
 
 ---
 

@@ -424,11 +424,14 @@ async function vtScanUrl(url) {
 // ---------------------------------------------------------------------------
 
 const APIFY_RIS_TIMEOUT_MS = 290000; // live scraping can take a few minutes
-const APIFY_SEARCH_TIMEOUT_MS = 120000;
+const APIFY_SEARCH_TIMEOUT_MS = 290000; // actor cold-starts can take a couple of minutes
 
 async function apifyRunActor(actorId, input, ms) {
   if (!CONFIG.apifyToken) throw httpError(503, 'Web search is not configured on this deployment');
-  const url = `${CONFIG.apifyApiBase}/acts/${actorId}/run-sync-get-dataset-items?token=${encodeURIComponent(CONFIG.apifyToken)}`;
+  // Apify's sync endpoint waits up to 300s server-side; keep our client budget just under it
+  const url = `${CONFIG.apifyApiBase}/acts/${actorId}/run-sync-get-dataset-items?token=${encodeURIComponent(
+    CONFIG.apifyToken
+  )}&timeout=${Math.floor(ms / 1000) - 5}`;
   const res = await fetchTimeout(
     url,
     { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) },
@@ -440,7 +443,7 @@ async function apifyRunActor(actorId, input, ms) {
 
   if (!res.ok) {
     // deployer-facing log with the raw provider message; client gets white-labeled guidance
-    console.error(`[web-search] actor ${actorId} failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+    console.error(`[web-search] actor ${actorId} failed: HTTP ${res.status} ${text.slice(0, 500)}`);
     if (res.status === 401 || res.status === 403)
       throw httpError(503, 'Web search credentials were rejected — re-copy the platform API token from your account settings into the environment variable and redeploy. See the README web-search checklist.');
     if (res.status === 402)
@@ -449,6 +452,8 @@ async function apifyRunActor(actorId, input, ms) {
       throw httpError(503, 'Web search is misconfigured — the configured search backend wasn’t found. Check the actor ID override and redeploy. See the README web-search checklist.');
     if (res.status === 429)
       throw httpError(429, 'Web search is rate limited — wait a moment and try again');
+    if (res.status === 400 || res.status === 408 || res.status >= 500)
+      throw httpError(502, 'Web search could not complete — the search backend rejected or failed the run. The exact cause is in your deployment logs ([web-search] lines); if it persists, please report it so the request can be adjusted.');
     throw httpError(502, 'Web search failed');
   }
 
@@ -491,21 +496,33 @@ async function reverseImageSearch(imageUrl) {
 }
 
 // What the web says about a scanned domain — top organic search results.
+// NOTE: the search actor's "queries" field is a STRING (newline-separated for
+// multiple queries) — an array is rejected by input validation with HTTP 400.
+// Output rows use { title, url, displayedUrl, description, position }.
 async function domainWebResults(hostname) {
   const items = await apifyRunActor(
     CONFIG.apifySearchActor,
-    { queries: [hostname], maxPagesPerQuery: 1 },
+    { queries: String(hostname), maxPagesPerQuery: 1 },
     APIFY_SEARCH_TIMEOUT_MS
   );
   const row = (items || []).find((it) => it && typeof it === 'object' && Array.isArray(it.organicResults)) || {};
   const organic = (row.organicResults || [])
-    .map((o) => ({
-      title: typeof o.title === 'string' ? o.title : '',
-      link: typeof o.url === 'string' ? o.url : '',
-      source: typeof o.domain === 'string' && o.domain ? o.domain : '',
-      description: typeof o.description === 'string' ? o.description : '',
-      rank: typeof o.position === 'number' ? o.position : null,
-    }))
+    .map((o) => {
+      const link = typeof o.url === 'string' ? o.url : '';
+      let host = '';
+      try {
+        host = new URL(link).hostname;
+      } catch {
+        host = '';
+      }
+      return {
+        title: typeof o.title === 'string' ? o.title : '',
+        link,
+        source: typeof o.displayedUrl === 'string' && o.displayedUrl ? o.displayedUrl : host,
+        description: typeof o.description === 'string' ? o.description : '',
+        rank: typeof o.position === 'number' ? o.position : null,
+      };
+    })
     .filter((o) => o.title || o.link);
   return {
     available: true,
