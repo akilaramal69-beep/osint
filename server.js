@@ -52,13 +52,12 @@ const UA =
 
 const CONFIG = {
   vtKey: process.env.VT_API_KEY || '',
-  bdKey: process.env.BRIGHTDATA_API_KEY || process.env.BRIGHTDATA_API_TOKEN || '',
-  bdZone: process.env.BRIGHTDATA_SERP_ZONE || 'serp_api1',
-  // full proxy string for Lens file uploads: user:pass@host:port (optional)
-  bdProxy: process.env.BRIGHTDATA_PROXY || '',
-  // endpoint override (testing / self-hosted relay); not normally changed
-  bdUrl: process.env.BRIGHTDATA_URL || 'https://ub.api.brightdata.com/request',
-  bdLensUploadUrl: process.env.BRIGHTDATA_LENS_URL || 'https://lens.google.com/v3/upload',
+  apifyToken: process.env.APIFY_API_TOKEN || process.env.APIFY_TOKEN || '',
+  // actor overrides (rarely changed)
+  apifyRisActor: process.env.APIFY_RIS_ACTOR || 'omkar-cloud~google-reverse-image-search',
+  apifySearchActor: process.env.APIFY_SEARCH_ACTOR || 'apify~google-search-scraper',
+  // endpoint base override (testing / self-hosted relay)
+  apifyApiBase: (process.env.APIFY_API_BASE || 'https://api.apify.com/v2').replace(/\/+$/, ''),
   aiKey: process.env.TYPESAFE_API_KEY || process.env.JEVAI_API_KEY || '',
   aiModel: process.env.JEVAI_MODEL || 'jev-latest',
   aiUrl: (process.env.JEVAI_URL || 'https://api.typesafe.ai/v1/systemone').replace(/\/+$/, ''),
@@ -417,145 +416,101 @@ async function vtScanUrl(url) {
 }
 
 // ---------------------------------------------------------------------------
-// web search & reverse-image search (provider: Bright Data SERP API — never named to clients)
-//   - Google Lens upload-by-URL  → exact + visual matches for a remote image URL
-//   - Google Lens upload-by-file → same, for locally uploaded images (via the
-//     provider's proxy network — needs optional proxy credentials)
-//   - Google web search          → what the web says about a scanned domain
-// Free tier: 5,000 requests/month; each call costs 1 request.
+// web search & reverse-image search (provider: Apify actors — never named to clients)
+//   - Reverse image search actor → every page using a given image URL
+//   - Google Search scraper      → what the web says about a scanned domain
+// Platform free tier: $5 of usage credit monthly (≈ 2,000 reverse-image searches).
+// Actors are run synchronously: POST /v2/acts/{actorId}/run-sync-get-dataset-items
 // ---------------------------------------------------------------------------
 
-const BD_SEARCH_TIMEOUT_MS = 60000;
+const APIFY_RIS_TIMEOUT_MS = 290000; // live scraping can take a few minutes
+const APIFY_SEARCH_TIMEOUT_MS = 120000;
 
-async function bdSerpRequest(targetUrl, ms = BD_SEARCH_TIMEOUT_MS) {
-  if (!CONFIG.bdKey) throw httpError(503, 'Web search is not configured on this deployment');
+async function apifyRunActor(actorId, input, ms) {
+  if (!CONFIG.apifyToken) throw httpError(503, 'Web search is not configured on this deployment');
+  const url = `${CONFIG.apifyApiBase}/acts/${actorId}/run-sync-get-dataset-items?token=${encodeURIComponent(CONFIG.apifyToken)}`;
   const res = await fetchTimeout(
-    CONFIG.bdUrl,
-    {
-      method: 'POST',
-      headers: { authorization: `Bearer ${CONFIG.bdKey}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ zone: CONFIG.bdZone, url: targetUrl, format: 'json' }),
-    },
+    url,
+    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) },
     ms
   ).catch(() => null);
 
-  if (!res) throw httpError(502, 'Web search failed (service unreachable or timed out)');
+  if (!res) throw httpError(504, 'Web search timed out — the search backend is busy, try again shortly');
   const text = await res.text().catch(() => '');
 
   if (!res.ok) {
     // deployer-facing log with the raw provider message; client gets white-labeled guidance
-    console.error(`[web-search] error: HTTP ${res.status} ${text.slice(0, 300)}`);
+    console.error(`[web-search] actor ${actorId} failed: HTTP ${res.status} ${text.slice(0, 300)}`);
     if (res.status === 401 || res.status === 403)
-      throw httpError(503, 'Web search credentials were rejected — re-copy the API key from your account settings into the environment variable and redeploy. See the README web-search checklist.');
-    if (res.status === 429 || res.status === 402)
-      throw httpError(429, 'Web search quota or rate limit reached — try again later (free tier: 5,000 requests/month)');
-    if (/zone/i.test(text))
-      throw httpError(
-        503,
-        `Web search is misconfigured — the server’s SERP zone wasn’t found. Create a SERP API zone named “${CONFIG.bdZone}” in your account control panel (see the README web-search checklist) and redeploy.`
-      );
+      throw httpError(503, 'Web search credentials were rejected — re-copy the platform API token from your account settings into the environment variable and redeploy. See the README web-search checklist.');
+    if (res.status === 402)
+      throw httpError(429, 'Web search is out of usage credit — the free monthly credit is exhausted. Top up your account or wait for the monthly reset. See the README web-search checklist.');
+    if (res.status === 404)
+      throw httpError(503, 'Web search is misconfigured — the configured search backend wasn’t found. Check the actor ID override and redeploy. See the README web-search checklist.');
+    if (res.status === 429)
+      throw httpError(429, 'Web search is rate limited — wait a moment and try again');
     throw httpError(502, 'Web search failed');
   }
 
-  let json = null;
+  let items;
   try {
-    json = JSON.parse(text);
+    items = JSON.parse(text);
   } catch {
-    /* raw HTML — some zones are not parsed; surface below */
+    console.error('[web-search] non-JSON actor response:', text.slice(0, 200));
+    throw httpError(502, 'Web search returned an unexpected format');
   }
-  if (json === null || typeof json !== 'object') {
-    console.error('[web-search] unexpected response format:', String(text).slice(0, 200));
-    throw httpError(502, 'Web search returned an unexpected format — make sure the zone is a SERP API zone with parsed output enabled (see the README web-search checklist)');
+  if (!Array.isArray(items)) {
+    console.error('[web-search] unexpected actor output type:', typeof items);
+    throw httpError(502, 'Web search returned an unexpected format');
   }
-  return json;
+  return items;
 }
 
-// normalize a Lens response into a stable shape for the UI
-function normalizeLens(json) {
-  if (!json || typeof json !== 'object') return { available: false, exactMatches: [], visualMatches: [] };
-  const clean = (arr) =>
-    (Array.isArray(arr) ? arr : [])
-      .map((m) => ({
-        title: typeof m.title === 'string' ? m.title : '',
-        link: typeof m.link === 'string' ? m.link : '',
-        source: typeof m.source === 'string' ? m.source : '',
-        image: typeof m.image === 'string' ? m.image : typeof m.image_base64 === 'string' ? m.image_base64 : typeof m.image_url === 'string' ? m.image_url : '',
-        rank: typeof m.rank === 'number' ? m.rank : null,
-      }))
-      .filter((m) => m.title || m.link);
+// Reverse-image search: every page that uses the given image URL.
+// (Only image URLs are supported — uploaded files have no public URL to search.)
+async function reverseImageSearch(imageUrl) {
+  const items = await apifyRunActor(CONFIG.apifyRisActor, { images: [imageUrl], maxResults: 1 }, APIFY_RIS_TIMEOUT_MS);
+  const row = items.find((it) => it && typeof it === 'object' && (it.input_image || it.exact_matches)) || items[0] || {};
+  const matches = (Array.isArray(row.exact_matches) ? row.exact_matches : [])
+    .map((m) => ({
+      title: typeof m.title === 'string' ? m.title : '',
+      link: typeof m.link === 'string' ? m.link : '',
+      source: typeof m.source === 'string' ? m.source : typeof m.domain === 'string' ? m.domain : '',
+      domain: typeof m.domain === 'string' ? m.domain : '',
+      date: typeof m.date === 'string' ? m.date : '',
+      imageSize:
+        m.image && typeof m.image.width === 'number' && typeof m.image.height === 'number' ? `${m.image.width}×${m.image.height}` : '',
+      rank: typeof m.position === 'number' ? m.position : null,
+    }))
+    .filter((m) => m.title || m.link);
   return {
     available: true,
-    exactMatches: clean(json.exact_matches).slice(0, 12),
-    visualMatches: clean(json.images).slice(0, 12),
+    matchCount: typeof row.exact_match_count === 'number' ? row.exact_match_count : matches.length,
+    exactMatches: matches.slice(0, 40),
   };
-}
-
-async function lensByUrl(imageUrl) {
-  const json = await bdSerpRequest(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(imageUrl)}`);
-  return normalizeLens(json);
-}
-
-// Lens upload for locally-uploaded images — goes through the provider's proxy
-// network (multipart POST with the image under the "encoded_image" field).
-// Requires BRIGHTDATA_PROXY (user:pass@host:port) — see README.
-async function lensByUpload(buf, mime) {
-  if (!CONFIG.bdProxy) {
-    throw httpError(
-      503,
-      'Web-presence search for uploaded files isn’t configured on this deployment. Paste a public image URL instead (it will be searched automatically), or configure the optional upload credentials — see the README web-search checklist.'
-    );
-  }
-  let ProxyAgent;
-  try {
-    ({ ProxyAgent } = require('undici'));
-  } catch {
-    throw httpError(503, 'Web-presence upload search is unavailable on this deployment (missing dependency)');
-  }
-  let proxyUrl = CONFIG.bdProxy;
-  if (!/^[a-z]+:\/\//i.test(proxyUrl)) proxyUrl = `http://${proxyUrl}`;
-
-  const form = new FormData();
-  form.append('encoded_image', new Blob([buf], { type: mime || 'image/png' }), 'image.' + (String(mime || 'image/png').split('/')[1] || 'png'));
-
-  const res = await fetchTimeout(
-    CONFIG.bdLensUploadUrl,
-    { method: 'POST', body: form, dispatcher: new ProxyAgent(proxyUrl) },
-    BD_SEARCH_TIMEOUT_MS
-  ).catch((e) => {
-    console.error('[web-search] lens upload error:', e && e.message);
-    return null;
-  });
-  if (!res) throw httpError(502, 'Web-presence search failed (upload service unreachable)');
-  const text = await res.text().catch(() => '');
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    /* not JSON */
-  }
-  if (!res.ok || !json || typeof json !== 'object') {
-    console.error(`[web-search] lens upload denied: HTTP ${res.status} ${text.slice(0, 300)}`);
-    throw httpError(502, 'Web-presence search failed — check the upload credentials (see the README web-search checklist)');
-  }
-  return normalizeLens(json);
 }
 
 // What the web says about a scanned domain — top organic search results.
 async function domainWebResults(hostname) {
-  const json = await bdSerpRequest(`https://www.google.com/search?q=${encodeURIComponent(hostname)}&num=10`);
-  const organic = (Array.isArray(json.organic) ? json.organic : [])
+  const items = await apifyRunActor(
+    CONFIG.apifySearchActor,
+    { queries: [hostname], maxPagesPerQuery: 1 },
+    APIFY_SEARCH_TIMEOUT_MS
+  );
+  const row = (items || []).find((it) => it && typeof it === 'object' && Array.isArray(it.organicResults)) || {};
+  const organic = (row.organicResults || [])
     .map((o) => ({
       title: typeof o.title === 'string' ? o.title : '',
-      link: typeof o.link === 'string' ? o.link : '',
-      source: typeof o.source === 'string' && o.source ? o.source : typeof o.display_link === 'string' ? o.display_link : '',
+      link: typeof o.url === 'string' ? o.url : '',
+      source: typeof o.domain === 'string' && o.domain ? o.domain : '',
       description: typeof o.description === 'string' ? o.description : '',
-      rank: typeof o.rank === 'number' ? o.rank : null,
+      rank: typeof o.position === 'number' ? o.position : null,
     }))
     .filter((o) => o.title || o.link);
   return {
     available: true,
     results: organic.slice(0, 8),
-    resultCount: (json.general && json.general.results_cnt) || organic.length,
+    resultCount: organic.length,
   };
 }
 
@@ -839,8 +794,7 @@ app.get('/api/config', (req, res) =>
     aiVerdict: Boolean(CONFIG.aiKey),
     securityEngines: Boolean(CONFIG.vtKey),
     imageAnalysis: true,
-    webSearch: Boolean(CONFIG.bdKey),
-    lensUpload: Boolean(CONFIG.bdProxy),
+    webSearch: Boolean(CONFIG.apifyToken),
     maxUploadMb: MAX_BODY_MB,
     maxHops: MAX_HOPS,
   })
@@ -939,13 +893,16 @@ app.post(
 
     const [analysisR, webR] = await Promise.allSettled([
       photoscanScan(dataUrl, typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt : undefined),
-      // reverse-image search: remote URL via Lens upload-by-URL; local upload via the
-      // provider proxy (only if configured) — otherwise a clear, actionable notice
+      // reverse-image search works with public image URLs (the search backend
+      // looks the picture up by URL); uploads get a clear, actionable notice
       sourceUrl
-        ? lensByUrl(sourceUrl)
-        : CONFIG.bdKey
-          ? lensByUpload(Buffer.from(b64, 'base64'), mime)
-          : Promise.resolve({ available: false, error: 'Web search is not configured on this deployment' }),
+        ? CONFIG.apifyToken
+          ? reverseImageSearch(sourceUrl)
+          : Promise.resolve({ error: 'Web search is not configured on this deployment' })
+        : Promise.resolve({
+            error:
+              'Reverse-image search works with public image URLs — paste the image’s URL in the field above to find every page using it. Uploaded files still get the full AI analysis.',
+          }),
     ]);
 
     res.json({
@@ -971,9 +928,9 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`TraceLens listening on port ${PORT}`);
   console.log(`  VirusTotal: ${CONFIG.vtKey ? 'configured' : 'NOT configured (set VT_API_KEY)'}`);
-  console.log(`  Web search (Bright Data): ${CONFIG.bdKey ? `configured (zone: ${CONFIG.bdZone})` : 'NOT configured (set BRIGHTDATA_API_KEY)'}`);
-  if (CONFIG.bdKey)
-    console.log(`  Lens uploads (proxy): ${CONFIG.bdProxy ? 'configured' : 'NOT configured (set BRIGHTDATA_PROXY=user:pass@host:port for uploaded-image reverse search)'}`);
+  console.log(
+    `  Web search (Apify): ${CONFIG.apifyToken ? `configured (RIS actor: ${CONFIG.apifyRisActor}, search actor: ${CONFIG.apifySearchActor})` : 'NOT configured (set APIFY_API_TOKEN)'}`
+  );
   console.log(`  AI verdict (Jev): ${CONFIG.aiKey ? 'configured' : 'NOT configured (set TYPESAFE_API_KEY)'}`);
   console.log(`  PhotoScan: ${CONFIG.photoscanUrl}`);
 });

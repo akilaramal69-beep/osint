@@ -16,7 +16,7 @@ const hostOf = (u) => {
 const truncateMiddle = (s, n = 56) =>
   String(s).length <= n ? String(s) : `${String(s).slice(0, n - 18)}…${String(s).slice(-14)}`;
 
-let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, webSearch: false, lensUpload: false, maxUploadMb: 15, maxHops: 10 };
+let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, webSearch: false, maxUploadMb: 15, maxHops: 10 };
 let lastUrlReport = null;
 let lastImageReport = null;
 let imageDataUrl = null;
@@ -33,7 +33,7 @@ async function init() {
   if (!CONFIG.securityEngines || !CONFIG.aiVerdict || !CONFIG.webSearch) $('#urlLimitedWarning').hidden = false;
   if (!CONFIG.webSearch) $('#imageKeyWarning').hidden = false;
   $('#dzHint').textContent = CONFIG.webSearch
-    ? `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — reverse-image search${CONFIG.lensUpload ? ' included' : ' works best when you paste a public image URL'} below`
+    ? `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — reverse-image search needs the image URL field below`
     : `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — or paste an image URL below`;
 }
 
@@ -875,69 +875,47 @@ function renderImageWeb(w) {
   const body = $('#visionBody');
   if (w && w.error) {
     const msg = w.error;
-    const inner = /^web[- ]presence search|^web search/i.test(msg) ? esc(msg) : `<strong>Web-presence search unavailable.</strong> ${esc(msg)}`;
+    const inner = /^reverse-image search|^web[- ]presence search|^web search/i.test(msg) ? esc(msg) : `<strong>Reverse-image search unavailable.</strong> ${esc(msg)}`;
     body.innerHTML = `<div class="notice amber">${inner}</div>`;
     return;
   }
   if (!w || !w.available) {
-    body.innerHTML = '<div class="notice amber"><strong>Web-presence search unavailable.</strong> Not configured on this deployment.</div>';
+    body.innerHTML = '<div class="notice amber"><strong>Reverse-image search unavailable.</strong> Not configured on this deployment.</div>';
     return;
   }
 
-  const exact = w.exactMatches || [];
-  const visual = w.visualMatches || [];
-  if (!exact.length && !visual.length) {
-    body.innerHTML = '<p class="empty-note">No web references found for this image — it may be rare or original content.</p>';
+  const matches = w.exactMatches || [];
+  if (!matches.length) {
+    body.innerHTML = '<p class="empty-note">No pages found using this image — it may be rare or original content.</p>';
     return;
   }
 
-  const matchBlock = (matches) =>
-    matches.length
-      ? `<div class="lens-grid">${matches
-          .map((m) => {
-            const link = m.link
-              ? `class="lens-card" href="${esc(m.link)}" target="_blank" rel="noopener noreferrer"`
-              : 'class="lens-card nolink" aria-disabled="true"';
-            return `<a ${link}>
-            ${m.image ? `<img src="${esc(m.image)}" alt="" loading="lazy" data-host="${esc(m.source || hostOf(m.link) || 'match')}" />` : `<div class="m-fallback">${esc(m.source || 'match')}</div>`}
-            <span class="lens-text">
-              <span class="lens-title">${esc(m.title || m.link || 'Match')}</span>
-              <span class="m-host">${esc(m.source || hostOf(m.link))}</span>
-            </span>
-          </a>`;
-          })
-          .join('')}</div>`
-      : '<p class="empty-note">None found.</p>';
-
+  const shown = matches.slice(0, 20);
+  const hiddenCount = matches.length - shown.length;
   body.innerHTML = `
-    <div class="match-tabs">
-      <button class="f-btn ${exact.length ? 'active' : ''}" data-m="exact">Exact matches (${exact.length})</button>
-      <button class="f-btn ${exact.length ? '' : 'active'}" data-m="visual">Visual matches (${visual.length})</button>
-    </div>
-    <div class="match-panels">
-      <div data-panel="exact" ${exact.length ? '' : 'hidden'}>${matchBlock(exact)}</div>
-      <div data-panel="visual" ${exact.length ? 'hidden' : ''}>${matchBlock(visual)}</div>
-    </div>
+    <p class="muted small" style="margin:0 0 12px">
+      <strong class="mono" style="color:var(--cyan)">${w.matchCount || matches.length}</strong> page${(w.matchCount || matches.length) === 1 ? '' : 's'} use this image${hiddenCount > 0 ? ` — showing the first ${shown.length}` : ''}:
+    </p>
+    ${shown
+      .map(
+        (m) => `<a class="page-hit" href="${esc(m.link || '#')}" target="_blank" rel="noopener noreferrer">
+          <img src="https://icons.duckduckgo.com/ip3/${esc(m.domain || hostOf(m.link))}.ico" alt="" data-hide-on-error="1" />
+          <div class="ph-text">
+            <div class="ph-title">${esc(m.title || m.link || 'Match')}</div>
+            <div class="ph-url">${esc(m.domain || m.source || m.link)}</div>
+            ${m.date || m.imageSize ? `<div class="web-desc">${esc([m.date, m.imageSize].filter(Boolean).join(' · '))}</div>` : ''}
+          </div>
+        </a>`
+      )
+      .join('')}
   `;
 
-  // CSP-safe fallback for thumbnails that fail to load
-  $$('img[data-host]', body).forEach((img) => {
-    const fallback = () => {
-      const fb = document.createElement('div');
-      fb.className = 'm-fallback';
-      fb.textContent = img.dataset.host || 'unavailable';
-      img.replaceWith(fb);
-    };
-    if (img.complete && img.naturalWidth === 0) fallback();
-    else img.addEventListener('error', fallback);
+  // CSP-safe favicon fallback
+  $$('img[data-hide-on-error]', body).forEach((img) => {
+    const hide = () => (img.style.display = 'none');
+    if (img.complete && img.naturalWidth === 0) hide();
+    else img.addEventListener('error', hide);
   });
-
-  $$('.f-btn[data-m]', body).forEach((b) =>
-    b.addEventListener('click', () => {
-      $$('.f-btn[data-m]', body).forEach((x) => x.classList.toggle('active', x === b));
-      $$('[data-panel]', body).forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.m));
-    })
-  );
 }
 
 /* ---------------------------- export buttons ---------------------------- */

@@ -20,7 +20,7 @@
 
 ### 🖼 Image Scanner
 - **AI image analysis** — scene description, full OCR with per-item locations & notes, object/tag cloud, and a structured safety assessment (violence / adult content / hate symbols / personal data / geolocation risk).
-- **Reverse-image search** — powered by web-scale reverse search: **exact matches** (pages hosting the same image) and **visual matches** (similar images), with thumbnails, sources and links — tabbed for at-a-glance triage. Works with pasted image URLs out of the box; uploaded files are supported too when upload credentials are configured (see *Web search setup*).
+- **Reverse-image search** — paste a public image URL and TraceLens finds **every page using that image** — title, link, source, domain, date and image size — perfect for tracking stolen photos and finding image origins. (Uploaded files get the full AI analysis; the web lookup needs a public URL — see *Web search setup*.)
 - Accepts **file upload (drag & drop), data URLs (base64 and URL-encoded), raw base64, or a remote image URL**.
 
 ### 🛡 Built-in safety
@@ -41,17 +41,19 @@ The app runs with **zero API keys** — path tracing and the UI work immediately
 
 ## API keys
 
+## API keys
+
 | Env var | Where to get it | Free tier |
 |---|---|---|
 | `VT_API_KEY` | [virustotal.com](https://www.virustotal.com/gui/my-api) | 4 lookups/min · 500/day |
-| `BRIGHTDATA_API_KEY` | [brightdata.com](https://brightdata.com/) → Account Settings → API key — powers **web results**, **reverse-image search** and the AI's web-reputation factor | 5,000 requests/month (credits reset monthly) |
+| `APIFY_API_TOKEN` | [console.apify.com/settings/integrations](https://console.apify.com/settings/integrations) — powers **web results**, **reverse-image search** and the AI's web-reputation factor | $5 usage credit/month ≈ 2,000 reverse-image searches |
 | `TYPESAFE_API_KEY` | [console.typesafe.ai](https://console.typesafe.ai/home) — powers the AI safety verdict (Jev) | see console |
 | `PHOTOSCAN_URL` | *(optional)* image-analysis endpoint override | defaults to the hosted service |
 
 Run with keys locally:
 
 ```bash
-VT_API_KEY=xxx BRIGHTDATA_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
+VT_API_KEY=xxx APIFY_API_TOKEN=yyy TYPESAFE_API_KEY=zzz npm start
 ```
 
 ### Optional settings
@@ -60,8 +62,8 @@ VT_API_KEY=xxx BRIGHTDATA_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
 |---|---|---|
 | `PORT` | `3000` | HTTP port (Render sets this automatically) |
 | `JEVAI_MODEL` | `jev-latest` | AI verdict model alias |
-| `BRIGHTDATA_SERP_ZONE` | `serp_api1` | Name of your SERP API zone (see setup below) |
-| `BRIGHTDATA_PROXY` | *(unset)* | `user:pass@host:port` — enables reverse-image search for **uploaded** files (see setup below) |
+| `APIFY_RIS_ACTOR` | `omkar-cloud~google-reverse-image-search` | Reverse-image-search actor |
+| `APIFY_SEARCH_ACTOR` | `apify~google-search-scraper` | Web-search actor (domain results) |
 | `MAX_UPLOAD_MB` | `15` | Max image size |
 | `TRACE_MAX_HOPS` | `10` | Max redirects followed per trace (capped at 20) |
 | `RATE_LIMIT_PER_MIN` | `40` | API requests per client IP per minute |
@@ -70,8 +72,7 @@ VT_API_KEY=xxx BRIGHTDATA_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
 Every failed web-search call logs the exact diagnosis for the deployer:
 
 ```
-[web-search] error: HTTP 401 {"..."}
-[web-search] lens upload denied: HTTP 403 ...
+[web-search] actor omkar-cloud~google-reverse-image-search failed: HTTP 401 ...
 ```
 
 The on-page message stays white-labeled and points the deployer here.
@@ -93,9 +94,8 @@ The on-page message stays white-labeled and points the deployer here.
    | Key | Value |
    |---|---|
    | `VT_API_KEY` | your VirusTotal key |
-   | `BRIGHTDATA_API_KEY` | your Bright Data API key |
+   | `APIFY_API_TOKEN` | your Apify API token |
    | `TYPESAFE_API_KEY` | your AI-verdict key |
-   | `BRIGHTDATA_PROXY` | *(optional)* upload credentials — see below |
 
 4. **Create Web Service** → wait for the build → open your `onrender.com` URL. Done.
 
@@ -110,45 +110,39 @@ render blueprint launch  # from the repo root — prompts you for the env keys
 
 The blueprint marks the API keys as `sync: false`, so Render asks for them at launch and never commits them to the repo.
 
-### Web search setup (Bright Data)
+### Web search setup (Apify)
 
-The web features — "What the web says" on the link scanner, reverse-image search on the image scanner, and the AI's web-reputation factor — run on Bright Data's SERP API. The free tier includes **5,000 requests/month** (1 request = 1 credit), and credits reset on the 1st of each month. One URL scan costs 1 request (domain web search); one image scan costs 1 request (reverse-image search).
+The web features — "What the web says" on the link scanner, reverse-image search on the image scanner, and the AI's web-reputation factor — run on [Apify](https://apify.com) actors:
 
-**Setup (5 minutes, no credit card):**
+- **Reverse-image search**: the *Google Reverse Image Search* actor finds **every page using a given image** — title, link, source, domain, date and image size (up to 400 pages per picture).
+- **Web results**: the official *Google Search Results* actor fetches what the web says about the scanned domain.
 
-1. Sign up at [brightdata.com](https://brightdata.com/) — the free tier (5,000 credits/month) is available without a card.
-2. **Account Settings → API key** — copy the default key (or create one). It's shown only once.
-3. **Control panel → zones** ([brightdata.com/cp/zones](https://brightdata.com/cp/zones)) → **Add zone** → choose **SERP API**. Name it exactly `serp_api1` (the app's default — or set `BRIGHTDATA_SERP_ZONE` to a different name). Parsed-JSON output is part of the SERP zone type.
-4. Set the env vars on Render → Environment → **Save & Deploy**:
-   - `BRIGHTDATA_API_KEY` — the key from step 2
-   - `BRIGHTDATA_SERP_ZONE` — only if you named your zone something other than `serp_api1`
+**Setup (2 minutes, no credit card):**
 
-**Reverse-image search on uploaded files (optional):**
+1. Sign up at [apify.com](https://apify.com/) — the free plan includes **$5 of usage credit every month** (≈ 2,000 reverse-image searches at the actor's $2.50/1,000 images pricing).
+2. Copy your API token: [console.apify.com/settings/integrations](https://console.apify.com/settings/integrations) → **API tokens**.
+3. Set `APIFY_API_TOKEN` on Render → Environment → **Save & Deploy**. That's it — no zones, no proxies, no extra credentials.
 
-Pasting a public image URL works out of the box — the app asks the search backend to look it up directly. For **uploaded** images there's no public URL, so the file is sent through Bright Data's proxy network instead. To enable it:
+**How it's billed:** each reverse-image search runs one actor call for one image URL; each link scan runs one web-search actor call. The $5 monthly free credit covers roughly 2,000 of them combined; unused credit resets monthly. Live scraping means a reverse-image search can take up to ~2–4 minutes — the UI shows progress and results arrive when ready.
 
-1. Open your SERP zone in the control panel → **Access details** — you'll see your proxy username (format `brd-customer-hl_XXXXX-zone-serp_api1`) and password.
-2. Set `BRIGHTDATA_PROXY` to `USERNAME:PASSWORD@brd.superproxy.io:44445` (substitute your values) and redeploy.
+**Reverse-image search needs a public image URL.** Paste the image's URL in the URL field of the image scanner. Uploaded files (drag & drop) get the full AI content analysis, but the reverse-image card explains that a URL is needed for the web lookup (the search backend looks pictures up by URL — it has no way to receive an uploaded file).
 
-Without this, uploaded images still get the full AI content analysis — only the reverse-image search card shows a notice explaining how to enable it (or to paste a URL instead).
-
-**Verifying your key works** — a `200` with JSON means everything is set up:
+**Verifying your token works** — a `200` with a JSON array means everything is set up:
 
 ```bash
-curl -sS -X POST "https://ub.api.brightdata.com/request" \
-  -H "Authorization: Bearer YOUR_KEY" -H "Content-Type: application/json" \
-  -d '{"zone":"serp_api1","url":"https://www.google.com/search?q=test","format":"json"}'
+curl -sS -X POST "https://api.apify.com/v2/acts/omkar-cloud~google-reverse-image-search/run-sync-get-dataset-items?token=YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"images":["https://upload.wikimedia.org/wikipedia/commons/a/a8/Tour_Eiffel_Wikimedia_Commons.jpg"]}'
 ```
 
 **Common errors** (check Render logs for `[web-search]`):
 
 | On-page symptom / log | Meaning | Fix |
 |---|---|---|
-| `HTTP 401/403` | Wrong or expired API key | Re-copy it from Account Settings → API key and redeploy. |
-| Zone-not-found message | No SERP zone with the configured name | Create the zone (step 3 above), or set `BRIGHTDATA_SERP_ZONE` to match your zone's name. |
-| `HTTP 429/402` | Out of credits or rate limit | Free credits reset monthly; check your balance in the control panel. |
-| "unexpected format" | Zone isn't a SERP zone | Re-create it as a **SERP API** zone type (not a generic proxy/scraper zone). |
-| Upload search unavailable | `BRIGHTDATA_PROXY` missing | Follow the optional proxy setup above. |
+| `HTTP 401/403` | Wrong or expired token | Re-copy it from console.apify.com → Settings → Integrations and redeploy. |
+| `HTTP 402` | Out of usage credit | Top up at [apify.com/pricing](https://apify.com/pricing) or wait for the monthly free-credit reset. |
+| `HTTP 404` | Actor ID override is wrong | Restore the defaults (`omkar-cloud~google-reverse-image-search`, `apify~google-search-scraper`) and redeploy. |
+| Timeout message | The actor queue was busy | Retry — live scraping occasionally takes longer than the wait budget. |
 
 ---
 
@@ -191,7 +185,7 @@ The AI verdict runs whenever `TYPESAFE_API_KEY` is set — **even without other 
 ```json
 { "image": "<data URL | base64 | https://…>" }
 ```
-Returns `{ image: { bytes, mime, sourceUrl }, analysis: { description, ocr[], tags[], safety }, web: { available, exactMatches[], visualMatches[] } }` — each match: `{ title, link, source, image, rank }`.
+Returns `{ image: { bytes, mime, sourceUrl }, analysis: { description, ocr[], tags[], safety }, web: { available, matchCount, exactMatches[] } }` — each match: `{ title, link, source, domain, date, imageSize, rank }`.
 Either engine failing (e.g. missing key) is reported in its own `error` field — the other still runs.
 
 ### Others
@@ -205,7 +199,7 @@ Either engine failing (e.g. missing key) is reported in its own `error` field �
 ```
 tracelens/
 ├── server.js          # Express server: tracer, engines, web search, AI verdict, guards
-├── package.json       # runtime deps: express, undici (proxy uploads)
+├── package.json       # single runtime dep (express)
 ├── render.yaml        # Render blueprint
 └── public/
     ├── index.html     # UI markup
