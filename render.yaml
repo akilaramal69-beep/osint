@@ -1,0 +1,28 @@
+# TraceLens — Render blueprint
+# Launch with:  render blueprint launch
+# (or create a Web Service manually — see README.md)
+
+services:
+  - type: web
+    name: tracelens
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      # API keys — set these in the Render dashboard when prompted / after deploy.
+      # sync:false keeps their values out of your repo.
+      - key: VT_API_KEY
+        sync: false
+      - key: GOOGLE_VISION_API_KEY
+        sync: false
+      # Optional tuning:
+      - key: PHOTOSCAN_URL
+        value: https://photoscan-2j9p.zai-ai.site
+      - key: MAX_UPLOAD_MB
+        value: "15"
+      - key: TRACE_MAX_HOPS
+        value: "10"
+      - key: RATE_LIMIT_PER_MIN
+        value: "40"
