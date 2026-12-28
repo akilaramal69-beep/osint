@@ -59,10 +59,20 @@ VT_API_KEY=xxx GOOGLE_VISION_API_KEY=yyy TYPESAFE_API_KEY=zzz npm start
 |---|---|---|
 | `PORT` | `3000` | HTTP port (Render sets this automatically) |
 | `JEVAI_MODEL` | `jev-latest` | AI verdict model alias |
+| `GOOGLE_PROJECT_ID` | *(unset)* | Sent as `x-goog-user-project` — set only if your Vision key belongs to a different project/organization than the request context |
+| `VISION_URL` | Google's endpoint | Override the web-presence endpoint (self-hosted proxy, testing) |
 | `MAX_UPLOAD_MB` | `15` | Max image size |
 | `TRACE_MAX_HOPS` | `10` | Max redirects followed per trace (capped at 20) |
 | `RATE_LIMIT_PER_MIN` | `40` | API requests per client IP per minute |
 | `PHOTOSCAN_PROMPT` | *(built-in)* | Custom image-analysis prompt |
+
+When a web-presence call is denied, the app logs the exact diagnosis for the deployer, e.g.:
+
+```
+[web-presence] denied: HTTP 403 status=PERMISSION_DENIED reason=SERVICE_DISABLED message="Permission denied on the service."
+```
+
+Match the `reason=` code to the table below for the fix.
 
 ---
 
@@ -99,13 +109,35 @@ The blueprint marks the API keys as `sync: false`, so Render asks for them at la
 
 ### Google Vision key checklist (fixes "Permission denied on the service")
 
-If the web-presence card reports that credentials were denied:
+If the web-presence card reports that credentials were denied, the key is being rejected — **the app now tells you exactly why**. Every failed call writes the precise denial reason to your Render logs (look for `[web-presence] denied:`), and the on-page message names the specific cause. The reasons and their fixes:
 
-1. Create/select a project in [Google Cloud Console](https://console.cloud.google.com/).
-2. **APIs & Services → Library → Cloud Vision API → Enable.** The error appears when this step is missing.
+| Reason (in logs) | Meaning | Fix |
+|---|---|---|
+| `SERVICE_DISABLED` | The **Cloud Vision API is not enabled** for the key's project — the most common cause of "Permission denied on the service" | Console → **APIs & Services → Library → Cloud Vision API → Enable** — and make sure you enable it in **the same project the key belongs to** (check the project dropdown at the top). Then redeploy. |
+| `API_TARGET_BLOCKED` | The key is **API-restricted** and Vision isn't on its allowlist | Console → **APIs & Services → Credentials** → your key → **API restrictions** → add *Cloud Vision API* (or choose "Don't restrict key"). Then redeploy. |
+| `API_KEY_INVALID` | Key typo or deleted | Re-copy the key into the `GOOGLE_VISION_API_KEY` env var. Then redeploy. |
+| `IP_BLOCKED` / `CLIENT_IP_BLOCKED` | Key is restricted to specific IPs | Add the deployment's egress IPs to the allowlist — or remove the IP restriction (Render free-tier IPs aren't static, so removing it is easier). Then redeploy. |
+| `REFERER_BLOCKED` | Key is restricted to HTTP referrers | **Remove referrer restrictions entirely** — server-side calls send no referrer, so they can never match. Then redeploy. |
+| `PROJECT_BLOCKED` | Project blocked (billing/policy) | Console → Billing — make sure the project has billing enabled and isn't suspended. |
+| `USER_PROJECT_DENIED` | The `GOOGLE_PROJECT_ID` you set doesn't accept this key | Fix the project ID or unset `GOOGLE_PROJECT_ID`. |
+
+Setup checklist from scratch:
+
+1. Create/select a project in [Google Cloud Console](https://console.cloud.google.com/) and **enable billing** (required by Vision, even on the free tier).
+2. **APIs & Services → Library → Cloud Vision API → Enable.**
 3. **APIs & Services → Credentials → Create credentials → API key.**
-4. (Recommended) Restrict the key to the Cloud Vision API only — but **do not use HTTP-referrer restrictions** (server-side calls don't send a referrer); use IP restrictions or none.
-5. Redeploy after changing env vars on Render.
+4. (Recommended) Restrict the key to the Cloud Vision API only — but **never** use HTTP-referrer restrictions, and prefer no IP restrictions for a Render deployment.
+5. Set `GOOGLE_VISION_API_KEY` in Render → Environment → **Save & Deploy** (changing env vars requires a redeploy — changes alone don't restart the service until deployed).
+6. Optional: set `GOOGLE_PROJECT_ID` (the project ID, not the name) if your key belongs to a different project/organization than the request context — it's sent as the `x-goog-user-project` header.
+
+**Verifying the key works** — run this from any terminal; a `200` with JSON (even with warnings) means the key is fine, and any error shows the same reason code the app logs:
+
+```bash
+curl -sS -X POST "https://vision.googleapis.com/v1/images:annotate" \
+  -H "content-type: application/json" \
+  -H "x-goog-api-key: YOUR_KEY" \
+  -d '{"requests":[{"image":{"content":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKsMIQAAAABJRU5ErkJggg=="},"features":[{"type":"WEB_DETECTION","maxResults":1}]}]}'
+```
 
 ---
 

@@ -53,6 +53,8 @@ const UA =
 const CONFIG = {
   vtKey: process.env.VT_API_KEY || '',
   visionKey: process.env.GOOGLE_VISION_API_KEY || '',
+  gcpProject: process.env.GOOGLE_PROJECT_ID || '',
+  visionUrl: process.env.VISION_URL || 'https://vision.googleapis.com/v1/images:annotate',
   aiKey: process.env.TYPESAFE_API_KEY || process.env.JEVAI_API_KEY || '',
   aiModel: process.env.JEVAI_MODEL || 'jev-latest',
   aiUrl: (process.env.JEVAI_URL || 'https://api.typesafe.ai/v1/systemone').replace(/\/+$/, ''),
@@ -414,49 +416,113 @@ async function vtScanUrl(url) {
 // image web-presence search (provider: Google Cloud Vision WEB_DETECTION — never named to clients)
 // ---------------------------------------------------------------------------
 
+// Map the provider's machine-readable denial reason codes to specific, white-labeled
+// client guidance (no provider names — visitors never learn the backend). The exact
+// code + raw provider message go to server logs for the deployer, and the README's
+// key-checklist table maps each reason code to the exact console click-path.
+const VISION_DENIAL_REASONS = {
+  SERVICE_DISABLED:
+    'Web-presence search unavailable — the required service is not enabled for this key’s project (reason: SERVICE_DISABLED). Enable it in your cloud console — APIs & Services → Library → enable the service for this key’s project — then redeploy. See the README key checklist.',
+  API_TARGET_BLOCKED:
+    'Web-presence search unavailable — the key is restricted to other services (reason: API_TARGET_BLOCKED). Add this service to the key’s allowed-API list — APIs & Services → Credentials → key → restrictions — or remove the restriction, then redeploy. See the README key checklist.',
+  API_KEY_INVALID:
+    'Web-presence search unavailable — the key is invalid (reason: API_KEY_INVALID). Re-copy it from your cloud console into the environment variable and redeploy.',
+  API_KEY_SERVICE_BLOCKED:
+    'Web-presence search unavailable — this key is not allowed to call the required service (reason: API_KEY_SERVICE_BLOCKED). Check the key’s restrictions in your cloud console. See the README key checklist.',
+  IP_BLOCKED:
+    'Web-presence search unavailable — the key only accepts specific IP addresses (reason: IP_BLOCKED). Add this deployment’s egress IPs to the allowlist, or lift the IP restriction, then redeploy. See the README key checklist.',
+  REFERER_BLOCKED:
+    'Web-presence search unavailable — the key uses HTTP-referrer restrictions (reason: REFERER_BLOCKED), which never work for server-side calls because no referrer is sent. Remove the referrer restriction, then redeploy. See the README key checklist.',
+  CLIENT_IP_BLOCKED:
+    'Web-presence search unavailable — the caller IP was blocked by the key’s restrictions (reason: CLIENT_IP_BLOCKED). Add this deployment’s egress IPs to the key’s allowlist, then redeploy. See the README key checklist.',
+  PROJECT_BLOCKED:
+    'Web-presence search unavailable — the key’s project is blocked, likely a billing or policy issue (reason: PROJECT_BLOCKED). Check the project’s billing status in your cloud console.',
+  USER_PROJECT_DENIED:
+    'Web-presence search unavailable — the configured project override was refused for this key (reason: USER_PROJECT_DENIED). Make sure the project matches the key, or unset the project override. See the README key checklist.',
+};
+
+async function parseVisionError(res) {
+  const json = await res.json().catch(() => null);
+  const err = (json && json.error) || {};
+  const info = (Array.isArray(err.details) ? err.details : []).find((d) => d && typeof d.reason === 'string') || {};
+  return { http: res.status, status: err.status || '', reason: info.reason || '', message: err.message || '' };
+}
+
+function visionDenialError(diag) {
+  // deployer-facing log — full detail including the raw provider message.
+  // The README's key-checklist table maps each reason code to its exact fix.
+  console.error(`[web-presence] denied: HTTP ${diag.http} status=${diag.status} reason=${diag.reason || 'n/a'} message="${diag.message}"`);
+  const clientMsg =
+    VISION_DENIAL_REASONS[diag.reason] ||
+    `Web-presence search unavailable — the configured credentials were denied (reason: ${diag.reason || 'unknown'}). Enable the required service for the key’s project and check the key’s restrictions, then redeploy. See the README key checklist.`;
+  return httpError(503, clientMsg);
+}
+
 async function visionScan(b64) {
   if (!CONFIG.visionKey) throw httpError(503, 'Web-presence search is not configured on this deployment');
-  const res = await fetch('https://vision.googleapis.com/v1/images:annotate', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': CONFIG.visionKey },
-    body: JSON.stringify({
-      requests: [
-        {
-          image: { content: b64 },
-          features: [{ type: 'WEB_DETECTION', maxResults: 10 }],
-        },
-      ],
-    }),
-  }).catch(() => null);
-  if (!res) throw httpError(502, 'Web-presence search failed (service unreachable)');
-  const json = await res.json().catch(() => null);
-  if (!res.ok) {
-    const detail = (json && json.error && json.error.message) || `HTTP ${res.status}`;
-    console.error('Vision error:', res.status, detail);
-    if (res.status === 403)
-      throw httpError(
-        503,
-        'Web-presence search unavailable — the configured credentials were denied. Enable the required API for the key’s project and check the key’s restrictions.'
-      );
-    if (res.status === 400) throw httpError(503, 'Web-presence search unavailable — invalid credentials.');
-    throw httpError(502, 'Web-presence search failed');
+
+  const body = JSON.stringify({
+    requests: [
+      {
+        image: { content: b64 },
+        features: [{ type: 'WEB_DETECTION', maxResults: 10 }],
+      },
+    ],
+  });
+
+  // Two equivalent auth transports (header / query param). If the first is denied
+  // we retry with the second — protects against middleware that strips custom headers.
+  const attempts = [
+    {
+      url: CONFIG.visionUrl,
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': CONFIG.visionKey,
+        ...(CONFIG.gcpProject ? { 'x-goog-user-project': CONFIG.gcpProject } : {}),
+      },
+    },
+    {
+      url: `${CONFIG.visionUrl}${CONFIG.visionUrl.includes('?') ? '&' : '?'}key=${encodeURIComponent(CONFIG.visionKey)}`,
+      headers: { 'content-type': 'application/json' },
+    },
+  ];
+
+  let lastDiag = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const res = await fetch(attempts[i].url, { method: 'POST', headers: attempts[i].headers, body }).catch(() => null);
+    if (!res) throw httpError(502, 'Web-presence search failed (service unreachable)');
+
+    if (res.ok) {
+      const json = await res.json().catch(() => null);
+      const r = (json && json.responses && json.responses[0]) || {};
+      if (r.error) {
+        console.error('[web-presence] response error:', r.error.message);
+        throw httpError(502, 'Web-presence search failed');
+      }
+      const w = r.webDetection || {};
+      return {
+        bestGuessLabels: (w.bestGuessLabels || []).map((x) => x.label).filter(Boolean),
+        webEntities: (w.webEntities || [])
+          .map((e) => ({ description: e.description || '', score: e.score || 0 }))
+          .filter((e) => e.description),
+        fullMatches: (w.fullMatchingImages || []).map((x) => x.url),
+        partialMatches: (w.partialMatchingImages || []).map((x) => x.url),
+        pages: (w.pagesWithMatchingImages || []).map((p) => ({ url: p.url, title: p.pageTitle || '' })),
+        visuallySimilar: (w.visuallySimilarImages || []).map((x) => x.url),
+      };
+    }
+
+    lastDiag = await parseVisionError(res);
+
+    if (res.status === 429) {
+      console.error('[web-presence] rate limited');
+      throw httpError(429, 'Web-presence search is busy — wait a moment and try again');
+    }
+    // credential denials: retry once with the alternate transport, then report
+    if ([400, 401, 403].includes(res.status) && i < attempts.length - 1) continue;
+    throw visionDenialError(lastDiag);
   }
-  const r = (json && json.responses && json.responses[0]) || {};
-  if (r.error) {
-    console.error('Vision response error:', r.error.message);
-    throw httpError(502, 'Web-presence search failed');
-  }
-  const w = r.webDetection || {};
-  return {
-    bestGuessLabels: (w.bestGuessLabels || []).map((x) => x.label).filter(Boolean),
-    webEntities: (w.webEntities || [])
-      .map((e) => ({ description: e.description || '', score: e.score || 0 }))
-      .filter((e) => e.description),
-    fullMatches: (w.fullMatchingImages || []).map((x) => x.url),
-    partialMatches: (w.partialMatchingImages || []).map((x) => x.url),
-    pages: (w.pagesWithMatchingImages || []).map((p) => ({ url: p.url, title: p.pageTitle || '' })),
-    visuallySimilar: (w.visuallySimilarImages || []).map((x) => x.url),
-  };
+  throw visionDenialError(lastDiag);
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +919,11 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`TraceLens listening on port ${PORT}`);
   console.log(`  VirusTotal: ${CONFIG.vtKey ? 'configured' : 'NOT configured (set VT_API_KEY)'}`);
-  console.log(`  Google Vision: ${CONFIG.visionKey ? 'configured' : 'NOT configured (set GOOGLE_VISION_API_KEY)'}`);
+  console.log(
+    `  Google Vision: ${CONFIG.visionKey ? 'configured' : 'NOT configured (set GOOGLE_VISION_API_KEY)'}${
+      CONFIG.gcpProject ? ` (project: ${CONFIG.gcpProject})` : ''
+    }`
+  );
   console.log(`  AI verdict (Jev): ${CONFIG.aiKey ? 'configured' : 'NOT configured (set TYPESAFE_API_KEY)'}`);
   console.log(`  PhotoScan: ${CONFIG.photoscanUrl}`);
 });
