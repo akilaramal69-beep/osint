@@ -20,7 +20,11 @@
 - **Path diagram** — a static vertical map of the whole chain for at-a-glance review.
 
 ### 🖼 Image Scanner
-- **AI image analysis** — scene description, full OCR with per-item locations & notes, object/tag cloud, and a structured safety assessment (violence / adult content / hate symbols / personal data / geolocation risk).
+- **Dual-model AI analysis** — two AI models analyze every image **in parallel** and their findings are merged for accuracy: a primary model (strong general analysis) and a second model (Cloudflare Workers AI, strong **multilingual OCR — including Sinhala**). In the merged report:
+  - **OCR entries are unioned and deduplicated** — each entry shows which model read it, and text found by **both models** is flagged as confirmed.
+  - **Sinhala-aware accuracy** — when Sinhala script is detected (සිංහල), those entries are surfaced first and transcriptions favor the stronger multilingual model (the primary model is unreliable for Sinhala).
+  - Descriptions from both models are shown (the second in a collapsible), tags are unioned, and safety takes the more cautious of the two ratings.
+  - Either model failing degrades gracefully to the other — the report shows per-model status chips (generic names; visitors never learn the providers).
 - **Reverse-image search** — paste a public image URL and TraceLens finds **every page using that image** — title, link, source, domain, date and image size — perfect for tracking stolen photos and finding image origins. (Uploaded files get the full AI analysis; the web lookup needs a public URL — see *Web search setup*.)
 - Accepts **file upload (drag & drop), data URLs (base64 and URL-encoded), raw base64, or a remote image URL**.
 
@@ -50,12 +54,14 @@ The app runs with **zero API keys** — path tracing and the UI work immediately
 | `APIFY_API_TOKEN` | [console.apify.com/settings/integrations](https://console.apify.com/settings/integrations) — powers **reverse-image search** | $5 usage credit/month ≈ 2,000 searches |
 | `BRIGHTDATA_API_KEY` | [brightdata.com](https://brightdata.com/) → Account Settings → API key — powers the **page vulnerability scan** (Fetch API, no zone needed) | 5,000 requests/month |
 | `TYPESAFE_API_KEY` | [console.typesafe.ai](https://console.typesafe.ai/home) — powers the AI safety verdict (Jev) | see console |
+| `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` | [dash.cloudflare.com](https://dash.cloudflare.com/) → Workers AI — enables the **second image-analysis model** (dual pipeline, Sinhala/multilingual OCR) | see Workers AI pricing (~$0.10/$0.30 per M tokens) |
 | `PHOTOSCAN_URL` | *(optional)* image-analysis endpoint override | defaults to the hosted service |
 
 Run with keys locally:
 
 ```bash
-VT_API_KEY=xxx APIFY_API_TOKEN=yyy BRIGHTDATA_API_KEY=zzz TYPESAFE_API_KEY=www npm start
+VT_API_KEY=xxx APIFY_API_TOKEN=yyy BRIGHTDATA_API_KEY=zzz TYPESAFE_API_KEY=www \
+CLOUDFLARE_ACCOUNT_ID=aaa CLOUDFLARE_API_TOKEN=bbb npm start
 ```
 
 ### Optional settings
@@ -66,14 +72,16 @@ VT_API_KEY=xxx APIFY_API_TOKEN=yyy BRIGHTDATA_API_KEY=zzz TYPESAFE_API_KEY=www n
 | `JEVAI_MODEL` | `jev-latest` | AI verdict model alias |
 | `APIFY_RIS_ACTOR` | `omkar-cloud~google-reverse-image-search` | Reverse-image-search actor |
 | `BRIGHTDATA_UNLOCKER_ZONE` | *(unset)* | Optional — set to your Web Unlocker zone's name for full-fidelity headers; the default Fetch API needs no zone |
+| `CLOUDFLARE_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Second image-analysis model ID |
 | `MAX_UPLOAD_MB` | `15` | Max image size |
 | `TRACE_MAX_HOPS` | `10` | Max redirects followed per trace (capped at 20) |
 | `RATE_LIMIT_PER_MIN` | `40` | API requests per client IP per minute |
-| `PHOTOSCAN_PROMPT` | *(built-in)* | Custom image-analysis prompt |
+| `PHOTOSCAN_PROMPT` / `GEMMA_PROMPT` | *(built-in)* | Custom analysis prompts for the primary / secondary model |
 
-Every failed page-scan call logs the exact diagnosis for the deployer:
+Every failed analysis or page-scan call logs the exact diagnosis for the deployer:
 
 ```
+[analysis-2] failed: 401 "Authentication error"
 [page-scan] unlocker failed: HTTP 401 ...
 ```
 
@@ -177,6 +185,34 @@ curl -sS -X POST "https://api.brightdata.com/datasets/v3/scrape?dataset_id=gd_m6
 | Zone error (`HTTP 400`) after setting `BRIGHTDATA_UNLOCKER_ZONE` | No Web Unlocker zone with that name | Fix the zone name or unset the variable (the Fetch API needs no zone) and redeploy. |
 | "Fallback used" note on the card | The page fetcher failed but the tracer's capture was analyzed anyway | See the `[page-scan]` log line for why — results are still real, just from the tracer's fetch. |
 
+### Second image-analysis model setup (Cloudflare Workers AI)
+
+The image scanner runs a **dual pipeline**: the primary model plus a second model on Cloudflare Workers AI (`@cf/google/gemma-4-26b-a4b-it` by default) that is substantially better at transcribing **Sinhala** and other non-Latin scripts. Both run in parallel; OCR is unioned with per-model attribution ("confirmed" when both read the same text), and when Sinhala is detected, those entries are prioritized and prefer the second model's transcription.
+
+**Setup (3 minutes):**
+
+1. Sign up / log in at [dash.cloudflare.com](https://dash.cloudflare.com/) and open the **Workers AI** section (the free plan includes a small amount of usage; beyond that, Neuron pricing applies — the model costs ~$0.10 per million input tokens / $0.30 per million output tokens, so thousands of scans cost cents).
+2. Copy your **Account ID** (Workers AI overview page, right sidebar) into `CLOUDFLARE_ACCOUNT_ID`.
+3. Create an **API token**: [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) → **Create Token** → use the *Workers AI* template (or a custom token with **Account → Workers AI → Read & Write**). Set `CLOUDFLARE_API_TOKEN` to it.
+4. Set both env vars on Render → Environment → **Save & Deploy**.
+
+**Verifying your credentials work** — a `200` with `{"success":true,…}` means everything is set up:
+
+```bash
+curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/run/@cf/google/gemma-4-26b-a4b-it" \
+  -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Say hi"}]}'
+```
+
+**Common errors** (check Render logs for `[analysis-2]`):
+
+| On-page symptom / log | Meaning | Fix |
+|---|---|---|
+| Credentials-rejected message (`HTTP 401/403`) | Wrong token or account ID | Re-copy the Account ID (Workers AI overview page) and a fresh token with Workers AI permissions; redeploy. |
+| Model/account not found (`HTTP 404`) | Wrong model ID or account ID | Restore the default model (`@cf/google/gemma-4-26b-a4b-it`) and check the account ID; redeploy. |
+| `HTTP 429` | Rate limited | Retry shortly. |
+| "Model 2 failed" chip but analysis still shows | The second model errored; the primary model's analysis is shown alone | See the `[analysis-2]` log line for the reason — the chip's tooltip also carries it. |
+
 ---
 
 ## API reference
@@ -219,8 +255,24 @@ The AI verdict runs whenever `TYPESAFE_API_KEY` is set — **even without other 
 ```json
 { "image": "<data URL | base64 | https://…>" }
 ```
-Returns `{ image: { bytes, mime, sourceUrl }, analysis: { description, ocr[], tags[], safety }, web: { available, matchCount, exactMatches[] } }` — each match: `{ title, link, source, domain, date, imageSize, rank }`.
-Either engine failing (e.g. missing key) is reported in its own `error` field — the other still runs.
+Returns:
+```jsonc
+{
+  "image": { "bytes": 3480, "mime": "image/png", "sourceUrl": null },
+  "analysis": {
+    "description": "…",                 // primary model
+    "descriptionSecondary": "…",         // second model (when configured)
+    "sinhalaDetected": true,             // Sinhala script found in the OCR
+    "models": { "primary": "ok", "secondary": "ok" },   // or an error message per model
+    "ocr": [ { "content": "ශ්‍රී ලංකා…", "location": "top", "notes": "",
+               "source": "primary|secondary", "confirmed": true /* found by both */ } ],
+    "tags": ["…"],                       // unioned from both models
+    "safety": { "rating": "safe", "notes": "…", "categories": { … } }
+  },
+  "web": { "available": true, "matchCount": 3, "exactMatches": [ { "title", "link", "source", "domain", "date", "imageSize", "rank" } ] }
+}
+```
+Either analysis model failing (e.g. missing key) degrades to the other — the `models` object reports per-model status. The reverse-image search likewise reports its own `error` while analysis still runs.
 
 ### Others
 - `GET /api/health` — liveness probe

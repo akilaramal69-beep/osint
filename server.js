@@ -71,6 +71,15 @@ const CONFIG = {
   photoscanPrompt:
     process.env.PHOTOSCAN_PROMPT ||
     'You are an OSINT image analyst. Analyze the attached image and return ONLY a JSON object with these keys: scene_description (string), extracted_text (array of {content, location, notes} for every visible text element), objects_tags (array of short tags), safety_assessment (object with rating: safe|suspicious|unsafe, categories: {violence, adult_content, hate_or_symbols, personal_data, geolocation_risk}, notes). Be factual and specific.',
+  // second analysis model (provider: Cloudflare Workers AI — never named to clients).
+  // Strong multilingual OCR (incl. Sinhala) — runs in parallel with the primary model.
+  cfAccountId: process.env.CLOUDFLARE_ACCOUNT_ID || '',
+  cfApiToken: process.env.CLOUDFLARE_API_TOKEN || process.env.CLOUDFLARE_AI_TOKEN || '',
+  cfModel: process.env.CLOUDFLARE_MODEL || '@cf/google/gemma-4-26b-a4b-it',
+  cfApiBase: (process.env.CLOUDFLARE_AI_URL || 'https://api.cloudflare.com/client/v4/accounts').replace(/\/+$/, ''),
+  gemmaPrompt:
+    process.env.GEMMA_PROMPT ||
+    'You are an OSINT image analyst with expert multilingual OCR skills. Analyze the attached image and return ONLY a JSON object (no markdown fences, no commentary) with these keys: scene_description (string, factual), extracted_text (array of {content, location, notes} for EVERY visible text element — transcribe each text element exactly as written, in its native script; this includes Sinhala (සිංහල), Tamil, Arabic, Chinese, and any other script; do NOT translate, transliterate, or skip any script), objects_tags (array of short tags), safety_assessment (object with rating: safe|suspicious|unsafe, categories: {violence, adult_content, hate_or_symbols, personal_data, geolocation_risk}, notes).',
 };
 
 // ---------------------------------------------------------------------------
@@ -970,22 +979,30 @@ function normalizePhotoscan(json) {
   }
   const src = inner && typeof inner === 'object' ? inner : {};
   const rawText = typeof json.analysis === 'string' ? stripCodeFence(json.analysis) : '';
-  const ocrRaw = src.extracted_text || src.ocr || src.ocr_text || [];
-  const ocr = (Array.isArray(ocrRaw) ? ocrRaw : []).map((t) =>
-    typeof t === 'string' ? { content: t, location: '', notes: '' } : { content: t.content || '', location: t.location || '', notes: t.notes || '' }
-  );
-  const safety = src.safety_assessment || src.safety || {};
+  return normalizeAnalysisFields(src, rawText && !inner ? rawText : '', typeof json.durationMs === 'number' ? json.durationMs : null);
+}
+
+// shared field-normalizer for both analysis models (same output contract)
+function normalizeAnalysisFields(src, fallbackDescription, durationMs) {
+  const s = src && typeof src === 'object' ? src : {};
+  const ocrRaw = s.extracted_text || s.ocr || s.ocr_text || [];
+  const ocr = (Array.isArray(ocrRaw) ? ocrRaw : [])
+    .map((t) =>
+      typeof t === 'string' ? { content: t, location: '', notes: '' } : { content: t.content || '', location: t.location || '', notes: t.notes || '' }
+    )
+    .filter((t) => t.content);
+  const safety = s.safety_assessment || s.safety || {};
   return {
-    durationMs: typeof json.durationMs === 'number' ? json.durationMs : null,
-    description: src.scene_description || src.description || (rawText && !inner ? rawText : '') || '',
-    ocr: ocr.filter((t) => t.content),
-    tags: src.objects_tags || src.tags || [],
+    durationMs: durationMs ?? null,
+    description: s.scene_description || s.description || fallbackDescription || '',
+    ocr,
+    tags: (Array.isArray(s.objects_tags) ? s.objects_tags : s.tags) || [],
     safety: {
-      rating: safety.rating || 'unknown',
+      rating: String(safety.rating || 'unknown').toLowerCase(),
       notes: safety.notes || '',
       categories: safety.categories || {},
     },
-    raw: src,
+    raw: s,
   };
 }
 
@@ -1017,6 +1034,183 @@ async function photoscanScan(dataUrl, prompt) {
     throw httpError(502, 'Image analysis returned no results');
   }
   return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// second analysis model — strong multilingual OCR (incl. Sinhala).
+// Runs in parallel with the primary model; results are merged.
+// (provider: Cloudflare Workers AI — never named to clients)
+// ---------------------------------------------------------------------------
+
+const CF_AI_TIMEOUT_MS = 120000;
+
+function extractCfText(json) {
+  // Workers AI chat response: { success, result: { response } } — with fallbacks
+  const r = json && json.result;
+  if (!r) return '';
+  if (typeof r.response === 'string') return r.response;
+  if (Array.isArray(r.choices) && r.choices[0] && r.choices[0].message && typeof r.choices[0].message.content === 'string') {
+    return r.choices[0].message.content;
+  }
+  return '';
+}
+
+async function gemmaScan(dataUrl) {
+  if (!CONFIG.cfAccountId || !CONFIG.cfApiToken)
+    throw httpError(503, 'The secondary analysis model is not configured on this deployment');
+
+  const res = await fetchTimeout(
+    `${CONFIG.cfApiBase}/${encodeURIComponent(CONFIG.cfAccountId)}/ai/run/${CONFIG.cfModel}`,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${CONFIG.cfApiToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          { role: 'system', content: 'You are a precise multilingual OSINT image analyst. Always respond with valid JSON only.' },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: CONFIG.gemmaPrompt },
+              { type: 'image_url', image_url: { url: dataUrl } },
+            ],
+          },
+        ],
+        max_tokens: 4096,
+        temperature: 0.1,
+      }),
+    },
+    CF_AI_TIMEOUT_MS
+  ).catch(() => null);
+
+  if (!res) throw httpError(502, 'The secondary analysis model is unreachable or timed out');
+  const text = await res.text().catch(() => '');
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    console.error('[analysis-2] non-JSON response:', res.status, text.slice(0, 200));
+    throw httpError(502, 'The secondary analysis model failed (unexpected response)');
+  }
+  if (!res.ok || json.success === false) {
+    const detail = (json.errors && json.errors[0]) || json.error || `HTTP ${res.status}`;
+    console.error('[analysis-2] failed:', res.status, JSON.stringify(detail).slice(0, 300));
+    if (res.status === 401 || res.status === 403)
+      throw httpError(503, 'The secondary analysis model’s credentials were rejected — check the account ID and API token, then redeploy. See the README image-analysis checklist.');
+    if (res.status === 404)
+      throw httpError(503, 'The secondary analysis model is misconfigured — the model or account ID wasn’t found. Check CLOUDFLARE_MODEL / CLOUDFLARE_ACCOUNT_ID and redeploy.');
+    if (res.status === 429)
+      throw httpError(429, 'The secondary analysis model is rate limited — try again shortly');
+    throw httpError(502, 'The secondary analysis model failed');
+  }
+
+  // extract the model's text and parse the JSON it was asked to produce
+  const raw = extractCfText(json);
+  if (!raw) {
+    console.error('[analysis-2] no text in result:', JSON.stringify(json).slice(0, 200));
+    throw httpError(502, 'The secondary analysis model returned no content');
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(stripCodeFence(raw));
+  } catch {
+    // model wrapped in prose or fences with prose — try to find the JSON object
+    const m = raw.match(/\{[\s\S]*}/);
+    if (m) {
+      try {
+        parsed = JSON.parse(m[0]);
+      } catch {
+        /* fall through */
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    console.error('[analysis-2] unparseable model output:', raw.slice(0, 200));
+    throw httpError(502, 'The secondary analysis model returned an unparseable response');
+  }
+  const normalized = normalizeAnalysisFields(parsed, '', null);
+  if (!normalized.description && !normalized.ocr.length && !normalized.tags.length) {
+    throw httpError(502, 'The secondary analysis model returned no usable results');
+  }
+  return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// dual-pipeline merge — union both models' findings for accuracy
+// ---------------------------------------------------------------------------
+
+const SINHALA_RE = /[\u0D80-\u0DFF]/;
+
+const normOcrKey = (s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase();
+
+function mergeAnalyses(primary, secondary) {
+  if (primary && secondary) {
+    // ---- OCR merge: union with per-entry attribution ----
+    const byKey = new Map();
+    const push = (entry, source) => {
+      const key = normOcrKey(entry.content);
+      if (!key) return;
+      if (byKey.has(key)) {
+        const existing = byKey.get(key);
+        existing.source = 'both';
+        existing.confirmed = true;
+        // for non-Latin scripts the secondary model transcribes more faithfully — keep its location/notes
+        if (SINHALA_RE.test(entry.content) && source === 'secondary') {
+          existing.location = entry.location || existing.location;
+          existing.notes = entry.notes || existing.notes;
+        }
+      } else {
+        byKey.set(key, { ...entry, source, confirmed: false });
+      }
+    };
+    for (const e of primary.ocr) push(e, 'primary');
+    for (const e of secondary.ocr) push(e, 'secondary');
+    let ocr = [...byKey.values()];
+
+    // Sinhala accuracy: when the image contains Sinhala, sort those entries first
+    // and (for duplicates that slipped through with different transcriptions) keep
+    // the secondary model's version — the primary model is unreliable for Sinhala.
+    const hasSinhala = ocr.some((e) => SINHALA_RE.test(e.content));
+    if (hasSinhala) {
+      const sinhala = ocr.filter((e) => SINHALA_RE.test(e.content));
+      const rest = ocr.filter((e) => !SINHALA_RE.test(e.content));
+      ocr = [...sinhala, ...rest];
+    }
+
+    // ---- tags: union, primary order first ----
+    const tags = [...new Set([...(primary.tags || []), ...(secondary.tags || [])])];
+
+    // ---- safety: worse rating wins, both notes kept ----
+    const ORDER = { unsafe: 3, suspicious: 2, safe: 1, unknown: 0 };
+    const rating = (ORDER[secondary.safety.rating] || 0) > (ORDER[primary.safety.rating] || 0) ? secondary.safety.rating : primary.safety.rating;
+    const safety = {
+      rating,
+      notes: [primary.safety.notes, secondary.safety.notes].filter(Boolean).join(' | ') || '',
+      categories: { ...primary.safety.categories, ...secondary.safety.categories },
+    };
+
+    return {
+      description: primary.description || secondary.description || '',
+      descriptionSecondary: secondary.description || '',
+      ocr,
+      tags,
+      safety,
+      sinhalaDetected: hasSinhala,
+      models: { primary: 'ok', secondary: 'ok' },
+    };
+  }
+
+  // single-model fallback — whichever one succeeded, reshaped into the merged form
+  const one = primary || secondary;
+  if (!one) return null;
+  return {
+    description: one.description || '',
+    descriptionSecondary: '',
+    ocr: (one.ocr || []).map((e) => ({ ...e, source: primary ? 'primary' : 'secondary', confirmed: false })),
+    tags: one.tags || [],
+    safety: one.safety,
+    sinhalaDetected: (one.ocr || []).some((e) => SINHALA_RE.test(e.content)),
+    models: { primary: primary ? 'ok' : 'skipped', secondary: secondary ? 'ok' : 'skipped' },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,6 +1532,7 @@ app.get('/api/config', (req, res) =>
     aiVerdict: Boolean(CONFIG.aiKey),
     securityEngines: Boolean(CONFIG.vtKey),
     imageAnalysis: true,
+    imageAnalysisDual: Boolean(CONFIG.cfAccountId && CONFIG.cfApiToken),
     reverseImage: Boolean(CONFIG.apifyToken),
     pageSecurity: Boolean(CONFIG.bdKey),
     maxUploadMb: MAX_BODY_MB,
@@ -1468,8 +1663,13 @@ app.post(
       dataUrl = `data:${mime};base64,${b64}`;
     }
 
-    const [analysisR, webR] = await Promise.allSettled([
+    // dual analysis pipeline: primary model + secondary (multilingual/Sinhala) model,
+    // both in parallel with the reverse-image search — results merged for accuracy
+    const [primaryR, secondaryR, webR] = await Promise.allSettled([
       photoscanScan(dataUrl, typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt : undefined),
+      CONFIG.cfAccountId && CONFIG.cfApiToken
+        ? gemmaScan(dataUrl)
+        : Promise.reject(httpError(503, 'The secondary analysis model is not configured on this deployment')),
       // reverse-image search works with public image URLs (the search backend
       // looks the picture up by URL); uploads get a clear, actionable notice
       sourceUrl
@@ -1482,10 +1682,29 @@ app.post(
           }),
     ]);
 
+    const primary = primaryR.status === 'fulfilled' ? primaryR.value : null;
+    const secondary = secondaryR.status === 'fulfilled' ? secondaryR.value : null;
+    const primaryError = primaryR.status === 'fulfilled' ? null : (primaryR.reason && primaryR.reason.message) || 'Image analysis failed';
+    const secondaryError = secondaryR.status === 'fulfilled' ? null : (secondaryR.reason && secondaryR.reason.message) || 'The secondary analysis model failed';
+    const merged = mergeAnalyses(primary, secondary);
+
+    let analysis;
+    if (merged) {
+      analysis = merged;
+      // surface the per-model status (primary / secondary) without leaking providers
+      analysis.models = {
+        primary: primaryError || 'ok',
+        secondary: secondaryError || 'ok',
+      };
+      if (primaryError && secondaryError) analysis.error = primaryError;
+    } else {
+      analysis = { error: primaryError || secondaryError || 'Image analysis failed' };
+    }
+
     res.json({
       image: { bytes, mime, sourceUrl },
       scannedAt: new Date().toISOString(),
-      analysis: analysisR.status === 'fulfilled' ? analysisR.value : { error: (analysisR.reason && analysisR.reason.message) || 'Image analysis failed' },
+      analysis,
       web: webR.status === 'fulfilled' ? webR.value : { error: (webR.reason && webR.reason.message) || 'Web-presence search failed' },
     });
   })
@@ -1521,5 +1740,10 @@ app.listen(PORT, () => {
     `  Page security (Bright Data): ${CONFIG.bdKey ? `configured (zone: ${CONFIG.bdZone})` : 'NOT configured (set BRIGHTDATA_API_KEY) — falls back to the tracer’s own page capture'}`
   );
   console.log(`  AI verdict (Jev): ${CONFIG.aiKey ? 'configured' : 'NOT configured (set TYPESAFE_API_KEY)'}`);
+  console.log(
+    `  Secondary image model (Cloudflare): ${
+      CONFIG.cfAccountId && CONFIG.cfApiToken ? `configured (${CONFIG.cfModel})` : 'NOT configured (set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN for dual-model analysis incl. Sinhala OCR)'
+    }`
+  );
   console.log(`  PhotoScan: ${CONFIG.photoscanUrl}`);
 });

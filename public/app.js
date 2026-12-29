@@ -1073,6 +1073,12 @@ function renderImageResults(data, imgSrc) {
 
 /* ---------------------------- analysis card ---------------------------- */
 
+/* model-attribution labels (generic — no provider names) */
+const MODEL_LABELS = {
+  primary: { label: 'Model 1', short: 'M1', title: 'Primary AI model — strong general analysis' },
+  secondary: { label: 'Model 2', short: 'M2', title: 'Secondary AI model — strong multilingual/Sinhala transcription' },
+};
+
 function renderAnalysis(ps) {
   const body = $('#analysisBody');
   if (!ps || ps.error) {
@@ -1083,9 +1089,39 @@ function renderAnalysis(ps) {
   const rating = String(ps.safety.rating || 'unknown').toLowerCase();
   const badge = { safe: '✔ Safe', suspicious: '⚠ Suspicious', unsafe: '⛔ Unsafe' }[rating] || '? Unknown';
 
+  // ---- dual-model status strip ----
+  const models = ps.models || {};
+  const dual = models.primary || models.secondary;
+  let modelsStrip = '';
+  if (dual) {
+    const chipFor = (key) => {
+      const m = MODEL_LABELS[key];
+      const status = models[key];
+      if (!status) return '';
+      if (status === 'ok') return `<span class="chip green" title="${esc(m.title)}">✓ ${esc(m.label)}</span>`;
+      // "skipped" = not configured; anything else = an error message
+      if (status === 'skipped') return `<span class="chip" title="${esc(m.title)}">○ ${esc(m.label)} not configured</span>`;
+      return `<span class="chip amber" title="${esc(status)}">⚠ ${esc(m.label)} failed</span>`;
+    };
+    modelsStrip = `<div class="model-strip">${chipFor('primary')}${chipFor('secondary')}${
+      ps.sinhalaDetected ? `<span class="chip cyan" title="Sinhala script detected — transcriptions favor the stronger multilingual model">සිංහල Sinhala detected</span>` : ''
+    }</div>`;
+  }
+
+  // ---- OCR list with per-entry source attribution ----
+  const ocrMeta = (t) => {
+    const bits = [];
+    if (t.confirmed) bits.push(`<span class="chip green" title="both models read this text">✓ both</span>`);
+    if (t.source === 'secondary') bits.push(`<span class="chip cyan" title="transcribed by the multilingual model">${esc(MODEL_LABELS.secondary.short)}</span>`);
+    if (t.source === 'primary' && !t.confirmed) bits.push(`<span class="chip" title="transcribed by the primary model">${esc(MODEL_LABELS.primary.short)}</span>`);
+    if (t.location || t.notes) bits.push(`<span class="ocr-loc">${esc([t.location, t.notes].filter(Boolean).join(' · '))}</span>`);
+    return bits.length ? `<div class="ocr-meta">${bits.join(' ')}</div>` : '';
+  };
+
   body.innerHTML = `
+    ${modelsStrip}
     <div class="safety-box ${esc(rating)}">
-      <div class="safety-head"><span>${badge}</span><span class="chip ${rating === 'safe' ? 'green' : rating === 'unknown' ? '' : 'red'}">content check</span></div>
+      <div class="safety-head"><span>${badge}</span><span class="chip ${rating === 'safe' ? 'green' : rating === 'unknown' ? '' : 'red'}">content check${dual && models.primary === 'ok' && models.secondary === 'ok' ? ' · both models' : ''}</span></div>
       ${ps.safety.notes ? `<div class="safety-notes">${esc(ps.safety.notes)}</div>` : ''}
       ${
         Object.keys(ps.safety.categories).length
@@ -1095,24 +1131,24 @@ function renderAnalysis(ps) {
           : ''
       }
     </div>
-    <div class="section-label">Scene description</div>
+    <div class="section-label">Scene description${ps.descriptionSecondary ? ' — primary model' : ''}</div>
     <p style="margin:0;font-size:0.9rem">${esc(ps.description || '—')}</p>
     ${
+      ps.descriptionSecondary
+        ? `<details class="secondary-desc"><summary>Scene description — second model</summary><p style="margin:8px 0 0;font-size:0.88rem">${esc(ps.descriptionSecondary)}</p></details>`
+        : ''
+    }
+    ${
       ps.ocr.length
-        ? `<div class="section-label">Extracted text (OCR) — ${ps.ocr.length} item${ps.ocr.length === 1 ? '' : 's'}</div>
+        ? `<div class="section-label">Extracted text (OCR) — ${ps.ocr.length} item${ps.ocr.length === 1 ? '' : 's'}${dual ? ' · merged from both models' : ''}</div>
            ${ps.ocr
-             .map(
-               (t) =>
-                 `<div class="ocr-item"><div class="ocr-text">${esc(t.content)}</div>${
-                   t.location || t.notes ? `<div class="ocr-meta">${esc([t.location, t.notes].filter(Boolean).join(' · '))}</div>` : ''
-                 }</div>`
-             )
+             .map((t) => `<div class="ocr-item"><div class="ocr-text">${esc(t.content)}</div>${ocrMeta(t)}</div>`)
              .join('')}`
         : '<div class="section-label">Extracted text (OCR)</div><p class="empty-note">No visible text detected.</p>'
     }
     ${
       ps.tags.length
-        ? `<div class="section-label">Objects &amp; tags</div><div class="tag-cloud">${ps.tags.map((t) => `<span class="chip cyan">${esc(t)}</span>`).join('')}</div>`
+        ? `<div class="section-label">Objects &amp; tags${dual ? ' · merged' : ''}</div><div class="tag-cloud">${ps.tags.map((t) => `<span class="chip cyan">${esc(t)}</span>`).join('')}</div>`
         : ''
     }
   `;

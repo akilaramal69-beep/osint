@@ -21,9 +21,15 @@ services:
         sync: false
       - key: TYPESAFE_API_KEY
         sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
       # Optional tuning:
       - key: APIFY_RIS_ACTOR
         value: omkar-cloud~google-reverse-image-search
+      - key: CLOUDFLARE_MODEL
+        value: "@cf/google/gemma-4-26b-a4b-it"
       - key: PHOTOSCAN_URL
         value: https://photoscan-2j9p.zai-ai.site
       - key: MAX_UPLOAD_MB
