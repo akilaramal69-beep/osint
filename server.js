@@ -53,11 +53,17 @@ const UA =
 const CONFIG = {
   vtKey: process.env.VT_API_KEY || '',
   apifyToken: process.env.APIFY_API_TOKEN || process.env.APIFY_TOKEN || '',
-  // actor overrides (rarely changed)
+  // actor override (rarely changed)
   apifyRisActor: process.env.APIFY_RIS_ACTOR || 'omkar-cloud~google-reverse-image-search',
-  apifySearchActor: process.env.APIFY_SEARCH_ACTOR || 'apify~google-search-scraper',
   // endpoint base override (testing / self-hosted relay)
   apifyApiBase: (process.env.APIFY_API_BASE || 'https://api.apify.com/v2').replace(/\/+$/, ''),
+  // page fetch for the vulnerability scan (provider: Bright Data — never named to clients).
+  // Primary path is the zone-less Fetch API (works on the free tier); a Web Unlocker
+  // zone is an optional higher-fidelity path (real response headers incl. Set-Cookie).
+  bdKey: process.env.BRIGHTDATA_API_KEY || process.env.BRIGHTDATA_API_TOKEN || '',
+  bdZone: process.env.BRIGHTDATA_UNLOCKER_ZONE || '', // only set if you actually have an unlocker zone
+  bdUrl: process.env.BRIGHTDATA_URL || 'https://ub.api.brightdata.com/request',
+  bdFetchUrl: process.env.BRIGHTDATA_FETCH_URL || 'https://api.brightdata.com/datasets/v3/scrape',
   aiKey: process.env.TYPESAFE_API_KEY || process.env.JEVAI_API_KEY || '',
   aiModel: process.env.JEVAI_MODEL || 'jev-latest',
   aiUrl: (process.env.JEVAI_URL || 'https://api.typesafe.ai/v1/systemone').replace(/\/+$/, ''),
@@ -296,13 +302,18 @@ async function traceUrl(startUrl) {
       continue;
     }
 
-    // final hop — pull a bounded slice of HTML for page metadata
+    // final hop — pull a bounded slice of HTML for page metadata + security analysis
     if (res.status >= 200 && res.status < 300) {
       try {
         const html = (await res.text()).slice(0, 400000);
         if (/\bhtml\b|\bxml\b/i.test(hop.contentType) || html.trimStart().startsWith('<')) {
           hop.page = extractPageMeta(html, u.href);
         }
+        // internal (underscore) fields — analyzed server-side, stripped before the
+        // response is sent to the client
+        hop._html = html;
+        hop._headers = {};
+        for (const [hk, hv] of res.headers) hop._headers[hk.toLowerCase()] = hv;
       } catch {
         /* ignore body read errors */
       }
@@ -332,7 +343,20 @@ async function traceUrl(startUrl) {
     usesIpHost: hops.some((h) => h.isIpHost),
     idnHomograph: hops.some((h) => /^xn--/i.test(h.host) || h.host.includes('.xn--')),
     privateDowngrade: hops.some((h, idx) => idx > 0 && !h.secure && hops[idx - 1].secure),
+    credentialsInUrl: Boolean(startUrl.username || startUrl.password),
   };
+}
+
+// return a client-safe copy of a trace without internal (underscore) analysis fields.
+// The original object is left untouched — the page-security scan still needs them.
+function stripTraceInternal(trace) {
+  if (!trace || !Array.isArray(trace.hops)) return trace;
+  const out = { ...trace };
+  out.hops = trace.hops.map((h) => {
+    const { _html, _headers, ...rest } = h;
+    return rest;
+  });
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -424,7 +448,6 @@ async function vtScanUrl(url) {
 // ---------------------------------------------------------------------------
 
 const APIFY_RIS_TIMEOUT_MS = 290000; // live scraping can take a few minutes
-const APIFY_SEARCH_TIMEOUT_MS = 290000; // actor cold-starts can take a couple of minutes
 
 async function apifyRunActor(actorId, input, ms) {
   if (!CONFIG.apifyToken) throw httpError(503, 'Web search is not configured on this deployment');
@@ -495,39 +518,427 @@ async function reverseImageSearch(imageUrl) {
   };
 }
 
-// What the web says about a scanned domain — top organic search results.
-// NOTE: the search actor's "queries" field is a STRING (newline-separated for
-// multiple queries) — an array is rejected by input validation with HTTP 400.
-// Output rows use { title, url, displayedUrl, description, position }.
-async function domainWebResults(hostname) {
-  const items = await apifyRunActor(
-    CONFIG.apifySearchActor,
-    { queries: String(hostname), maxPagesPerQuery: 1 },
-    APIFY_SEARCH_TIMEOUT_MS
-  );
-  const row = (items || []).find((it) => it && typeof it === 'object' && Array.isArray(it.organicResults)) || {};
-  const organic = (row.organicResults || [])
-    .map((o) => {
-      const link = typeof o.url === 'string' ? o.url : '';
-      let host = '';
-      try {
-        host = new URL(link).hostname;
-      } catch {
-        host = '';
+// ---------------------------------------------------------------------------
+// page fetch & passive vulnerability assessment
+// (page fetch provider: Bright Data Web Unlocker — never named to clients)
+//
+// Detection ruleset (passive — no exploitation, only response inspection):
+//   1. OWASP secure headers  — HSTS, CSP, X-Frame-Options/frame-ancestors,
+//      X-Content-Type-Options, Referrer-Policy, Permissions-Policy
+//   2. Cookie security       — Secure / HttpOnly / SameSite flags
+//   3. Mixed content        — http:// subresources on https pages (script/iframe = high)
+//   4. Outdated libraries   — jQuery < 3.5 (CVE-2020-11022/23), < 1.12/2.2
+//      (CVE-2019-11358), Bootstrap < 3.4 (CVE-2019-8331)
+//   5. Forms & TLS          — password forms over http, external form actions
+//   6. Info disclosure      — Server/X-Powered-By version banners
+//   7. Inline-JS risk surface — event handler attributes, eval/document.write
+// ---------------------------------------------------------------------------
+
+const BD_FETCH_TIMEOUT_MS = 60000;
+const BD_FETCH_DATASET = 'gd_m6gjtfmeh43we6cqc'; // zone-less "any URL as HTML" fetch dataset
+
+// build the fallback result from the tracer's own final-hop capture
+function tracerFallback(trace, error) {
+  const fallbackHop = (trace && trace.hops && trace.hops.length && trace.hops[trace.hops.length - 1]) || {};
+  return {
+    ok: false,
+    source: 'tracer',
+    statusCode: fallbackHop.status,
+    headers: fallbackHop._headers || {},
+    body: fallbackHop._html || '',
+    error,
+  };
+}
+
+// map a provider HTTP failure to a white-labeled client message
+function bdPageError(status, text) {
+  if (status === 401 || status === 403)
+    return 'Page security scan credentials were rejected — re-copy the API key from your account settings into the environment variable and redeploy. See the README page-scan checklist.';
+  if (status === 402 || status === 429)
+    return 'Page security scan is out of usage credit or rate limited — try again later. See the README page-scan checklist.';
+  if (status === 404)
+    return 'Page security scan is misconfigured — the fetch dataset/zone override is wrong. Restore the defaults and redeploy. See the README page-scan checklist.';
+  return `Page security scan failed (HTTP ${status}). Details are in your deployment logs ([page-scan] lines).`;
+}
+
+// fetch the final page for analysis. Strategy chain:
+//   1. Fetch API (zone-less, free-tier)  → page_html; response headers merged from the tracer's capture
+//   2. Web Unlocker zone (optional, higher fidelity — only when BRIGHTDATA_UNLOCKER_ZONE is explicitly set)
+//   3. Tracer's own capture (always available; weaker anti-bot bypass)
+async function fetchPageForAnalysis(url, trace) {
+  const tracer = tracerFallback(trace, null);
+
+  if (!CONFIG.bdKey) return { ...tracer, error: 'Page security scan is not configured on this deployment' };
+
+  // --- strategy 2 (optional): Web Unlocker zone — full fidelity (real headers incl. Set-Cookie) ---
+  if (CONFIG.bdZone) {
+    const res = await fetchTimeout(
+      CONFIG.bdUrl,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${CONFIG.bdKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ zone: CONFIG.bdZone, url, format: 'json' }),
+      },
+      BD_FETCH_TIMEOUT_MS
+    ).catch(() => null);
+    if (res && res.ok) {
+      const json = await res.json().catch(() => null);
+      if (json && typeof json === 'object' && typeof json.body === 'string') {
+        const headers = {};
+        for (const [hk, hv] of Object.entries(json.headers || {})) headers[String(hk).toLowerCase()] = hv;
+        return { ok: true, source: 'unlocker', statusCode: json.status_code || 200, headers, body: json.body.slice(0, 400000) };
       }
-      return {
-        title: typeof o.title === 'string' ? o.title : '',
-        link,
-        source: typeof o.displayedUrl === 'string' && o.displayedUrl ? o.displayedUrl : host,
-        description: typeof o.description === 'string' ? o.description : '',
-        rank: typeof o.position === 'number' ? o.position : null,
-      };
-    })
-    .filter((o) => o.title || o.link);
+    } else if (res) {
+      const text = await res.text().catch(() => '');
+      console.error(`[page-scan] unlocker failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+    }
+    // fall through to the Fetch API
+  }
+
+  // --- strategy 1: Fetch API — no zone required, returns the full page HTML ---
+  const fetchUrl = `${CONFIG.bdFetchUrl}${CONFIG.bdFetchUrl.includes('?') ? '&' : '?'}dataset_id=${BD_FETCH_DATASET}&include_errors=true`;
+  const res = await fetchTimeout(
+    fetchUrl,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${CONFIG.bdKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ input: [{ url }] }),
+    },
+    BD_FETCH_TIMEOUT_MS
+  ).catch(() => null);
+
+  if (!res) return tracerFallback(trace, 'Page fetch failed (service unreachable or timed out)');
+  const text = await res.text().catch(() => '');
+
+  if (!res.ok) {
+    console.error(`[page-scan] fetch failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+    return tracerFallback(trace, bdPageError(res.status, text));
+  }
+
+  let items;
+  try {
+    items = JSON.parse(text);
+  } catch {
+    console.error('[page-scan] non-JSON fetch response:', text.slice(0, 200));
+    return tracerFallback(trace, 'Page security scan failed (unexpected response format)');
+  }
+  const row = Array.isArray(items) ? items.find((it) => it && typeof it === 'object') : null;
+  const html = row && typeof row.page_html === 'string' ? row.page_html : '';
+  if (!html) {
+    // the page returned no content (error record?) — fall back to the tracer's capture
+    const errMsg = row && row.error && typeof row.error === 'string' ? `Page fetch failed: ${row.error}` : null;
+    return tracerFallback(trace, errMsg || 'Page security scan returned no page content');
+  }
+  // the Fetch API returns no response headers — merge the tracer's own capture
+  // (real response headers from the final hop) for the header-based checks
+  return {
+    ok: true,
+    source: 'fetch-api',
+    statusCode: tracer.statusCode || (row.final_url ? 200 : null),
+    headers: tracer.headers,
+    body: html.slice(0, 400000),
+  };
+}
+
+// --- analysis helpers ---
+
+function compareVersions(a, b) {
+  const pa = String(a).split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b).split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+const SEC_HEADER_CHECKS = [
+  {
+    header: 'strict-transport-security',
+    title: 'Missing Strict-Transport-Security (HSTS)',
+    severity: 'medium',
+    detail: 'The site never tells browsers to use HTTPS only. Visitors can be downgraded to HTTP first, enabling SSL-strip man-in-the-middle attacks.',
+  },
+  {
+    header: 'content-security-policy',
+    title: 'Missing Content-Security-Policy (CSP)',
+    severity: 'medium',
+    detail: 'No CSP is defined, so the page has no defense-in-depth against cross-site scripting (XSS) and content injection.',
+  },
+  {
+    header: 'x-frame-options',
+    title: 'Missing clickjacking protection',
+    severity: 'medium',
+    detail: 'Neither X-Frame-Options nor a CSP frame-ancestors directive is set, so the page can be embedded in an iframe and overlaid to trick users into clicking (clickjacking).',
+    passesWith: (h) => /frame-ancestors/i.test(h['content-security-policy'] || ''),
+  },
+  {
+    header: 'x-content-type-options',
+    title: 'Missing X-Content-Type-Options: nosniff',
+    severity: 'low',
+    detail: 'Browsers may MIME-sniff responses and execute content as a different type — a classic vector turning benign uploads into scripts.',
+  },
+  {
+    header: 'referrer-policy',
+    title: 'Missing Referrer-Policy',
+    severity: 'low',
+    detail: 'Full URLs (including query strings with tokens/IDs) can leak to any third-party resource the page links to.',
+  },
+  {
+    header: 'permissions-policy',
+    title: 'Missing Permissions-Policy',
+    severity: 'low',
+    detail: 'Powerful browser features (camera, microphone, geolocation) are not restricted, so any embedded content could request them.',
+  },
+];
+
+function analyzeCookies(headers, pageIsHttps, findings) {
+  const raw = headers['set-cookie'];
+  if (!raw) return { analyzed: 0, insecure: 0 };
+  // header may arrive as an array (multiple Set-Cookie) or a single string
+  const cookies = Array.isArray(raw) ? raw : [raw];
+  let analyzed = 0;
+  let insecure = 0;
+  for (const c of cookies) {
+    if (typeof c !== 'string' || !c.trim()) continue;
+    analyzed++;
+    const lower = c.toLowerCase();
+    const missing = [];
+    if (!/\bsecure\b/.test(lower) && pageIsHttps) missing.push('Secure');
+    if (!/\bhttponly\b/.test(lower)) missing.push('HttpOnly');
+    if (!/\bsamesite\s*=/i.test(c)) missing.push('SameSite');
+    if (missing.length >= 2 || (missing.length === 1 && missing[0] !== 'SameSite')) {
+      insecure++;
+      const name = c.split('=')[0].trim() || 'cookie';
+      findings.push({
+        id: `cookie-${name}`,
+        category: 'cookies',
+        severity: missing.includes('Secure') && missing.includes('HttpOnly') ? 'high' : 'medium',
+        title: `Insecure cookie: ${name.slice(0, 40)}`,
+        detail: `Cookie is set without ${missing.join(', ')} — it can be read by JavaScript (session theft via XSS) or sent over plain HTTP (theft on the wire).`,
+      });
+    }
+  }
+  return { analyzed, insecure };
+}
+
+function analyzeMixedContent(html, pageIsHttps, findings) {
+  if (!pageIsHttps || !html) return { scriptLike: 0, passive: 0 };
+  let scriptLike = 0;
+  let passive = 0;
+  const re = /(?:src|href|data-src)\s*=\s*["']http:\/\//gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    // classify by the element around the match (script/iframe/object = dangerous)
+    const before = html.slice(Math.max(0, m.index - 150), m.index).toLowerCase();
+    if (/<(script|iframe|object|embed)[^>]*\s/.test(before)) scriptLike++;
+    else passive++;
+  }
+  if (scriptLike > 0)
+    findings.push({
+      id: 'mixed-content-active',
+      category: 'transport',
+      severity: 'high',
+      title: `Mixed content: ${scriptLike} script/iframe resource${scriptLike === 1 ? '' : 's'} loaded over plain HTTP`,
+      detail: 'Active mixed content on an HTTPS page — an on-path attacker can hijack the page by modifying those scripts/iframes.',
+    });
+  if (passive > 0)
+    findings.push({
+      id: 'mixed-content-passive',
+      category: 'transport',
+      severity: 'low',
+      title: `Mixed content: ${passive} passive resource${passive === 1 ? '' : 's'} over plain HTTP`,
+      detail: 'Images/media loaded over HTTP on an HTTPS page — leaks referrers and lets an attacker swap displayed content.',
+    });
+  return { scriptLike, passive };
+}
+
+function analyzeLibraries(html, findings) {
+  const out = [];
+  if (!html) return out;
+  const jq = html.match(/jquery(?:[.\-/]|\/)?(\d+)\.(\d+)\.(\d+)/i) || html.match(/jquery[-.]?(\d+)\.(\d+)\.(\d+)/i);
+  if (jq) {
+    const ver = `${jq[1]}.${jq[2]}.${jq[3]}`;
+    if (compareVersions(ver, '3.5.0') < 0) {
+      const cves = compareVersions(ver, '1.12.0') < 0 || (ver.startsWith('2.') && compareVersions(ver, '2.2.0') < 0)
+        ? 'CVE-2019-11358 (prototype pollution) and CVE-2020-11022/11023 (XSS)'
+        : 'CVE-2020-11022 / CVE-2020-11023 (XSS)';
+      out.push(`jQuery ${ver}`);
+      findings.push({
+        id: 'lib-jquery',
+        category: 'software',
+        severity: 'high',
+        title: `Outdated jQuery ${ver} with known vulnerabilities`,
+        detail: `This jQuery version predates 3.5.0 and is affected by ${cves}. Attackers can abuse these flaws to run JavaScript in visitors' browsers.`,
+      });
+    } else {
+      out.push(`jQuery ${ver}`);
+    }
+  }
+  const bs = html.match(/bootstrap[.-]?v?(\d+)\.(\d+)\.(\d+)/i) || html.match(/\/(\d+)\.(\d+)\.(\d+)\/bootstrap/i);
+  if (bs) {
+    const ver = `${bs[1]}.${bs[2]}.${bs[3]}`;
+    if (compareVersions(ver, '3.4.0') < 0) {
+      out.push(`Bootstrap ${ver}`);
+      findings.push({
+        id: 'lib-bootstrap',
+        category: 'software',
+        severity: 'medium',
+        title: `Outdated Bootstrap ${ver} with known vulnerabilities`,
+        detail: 'Bootstrap below 3.4.0 is affected by CVE-2019-8331 — XSS via the Tooltip/Popover data-template attribute.',
+      });
+    } else {
+      out.push(`Bootstrap ${ver}`);
+    }
+  }
+  return out;
+}
+
+function analyzeForms(html, pageIsHttps, pageUrl, findings) {
+  if (!html) return { passwordOverHttp: false, externalAction: false };
+  let passwordOverHttp = false;
+  let externalAction = false;
+  const forms = html.match(/<form\b[^>]*>/gi) || [];
+  for (const f of forms) {
+    const actionMatch = f.match(/action\s*=\s*["']([^"']*)["']/i);
+    if (actionMatch && actionMatch[1] && /^https?:\/\//i.test(actionMatch[1])) {
+      try {
+        if (new URL(actionMatch[1]).hostname !== new URL(pageUrl).hostname) externalAction = true;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const hasPassword = /<input[^>]+type\s*=\s*["']?password/i.test(html);
+  if (hasPassword && !pageIsHttps) passwordOverHttp = true;
+  if (passwordOverHttp)
+    findings.push({
+      id: 'form-password-http',
+      category: 'forms',
+      severity: 'high',
+      title: 'Password form served over plain HTTP',
+      detail: 'The page contains a password field but is not encrypted — submitted credentials travel in clear text and can be intercepted.',
+    });
+  if (externalAction)
+    findings.push({
+      id: 'form-external-action',
+      category: 'forms',
+      severity: 'medium',
+      title: 'Form posts to an external domain',
+      detail: 'At least one form submits its data to a different domain than the page — common in phishing kits that relay harvested credentials.',
+    });
+  return { passwordOverHttp, externalAction };
+}
+
+function analyzeDisclosure(headers, findings) {
+  const out = [];
+  const server = headers['server'] || '';
+  if (/\d+\.\d+/.test(server)) {
+    out.push(`Server: ${server}`);
+    findings.push({
+      id: 'server-banner',
+      category: 'disclosure',
+      severity: 'low',
+      title: `Server software version disclosed (${server.slice(0, 40)})`,
+      detail: 'The Server header reveals exact software versions — letting attackers match known exploits to this site.',
+    });
+  }
+  const powered = headers['x-powered-by'] || '';
+  if (powered) {
+    out.push(`X-Powered-By: ${powered.slice(0, 40)}`);
+    findings.push({
+      id: 'powered-by',
+      category: 'disclosure',
+      severity: 'low',
+      title: `Technology stack disclosed (${powered.slice(0, 40)})`,
+      detail: 'X-Powered-By reveals the backend framework — free reconnaissance for targeted attacks.',
+    });
+  }
+  return out;
+}
+
+function analyzeInlineJs(html, findings) {
+  if (!html) return 0;
+  const handlerMatches = html.match(/\son[a-z]+\s*=\s*["']/gi) || [];
+  const count = handlerMatches.length;
+  const risky = /\b(?:eval\s*\(|document\.write\s*\()/.test(html);
+  if (risky)
+    findings.push({
+      id: 'inline-risky-js',
+      category: 'javascript',
+      severity: 'low',
+      title: 'Risky inline JavaScript (eval / document.write)',
+      detail: 'The page uses eval() or document.write() — both are dangerous with untrusted input and undermine CSP protections.',
+    });
+  return count;
+}
+
+// run the full passive assessment over a fetched page
+function analyzePageSecurity(pageUrl, fetched) {
+  const headers = fetched.headers || {};
+  const html = fetched.body || '';
+  const pageIsHttps = /^https:\/\//i.test(pageUrl);
+  const findings = [];
+
+  // 1. secure headers
+  let checksPassed = 0;
+  const missingHeaders = [];
+  for (const check of SEC_HEADER_CHECKS) {
+    const present = headers[check.header] !== undefined && String(headers[check.header]).trim() !== '';
+    if (present || (check.passesWith && check.passesWith(headers))) checksPassed++;
+    else {
+      missingHeaders.push(check.header);
+      findings.push({ id: `hdr-${check.header}`, category: 'headers', severity: check.severity, title: check.title, detail: check.detail });
+    }
+  }
+
+  // 2. cookies
+  const cookies = analyzeCookies(headers, pageIsHttps, findings);
+  // 3. mixed content
+  const mixed = analyzeMixedContent(html, pageIsHttps, findings);
+  // 4. outdated libraries
+  const libs = analyzeLibraries(html, findings);
+  // 5. forms
+  const forms = analyzeForms(html, pageIsHttps, pageUrl, findings);
+  // 6. info disclosure
+  const disclosed = analyzeDisclosure(headers, findings);
+  // 7. inline JS surface
+  const inlineHandlers = analyzeInlineJs(html, findings);
+
+  // score: severity-weighted deductions from a perfect 100
+  const WEIGHT = { high: 18, medium: 10, low: 4, info: 0 };
+  const deduction = findings.reduce((a, f) => a + (WEIGHT[f.severity] || 0), 0);
+  const score = Math.max(0, 100 - deduction);
+  const grade = score >= 95 ? 'A+' : score >= 85 ? 'A' : score >= 70 ? 'B' : score >= 55 ? 'C' : score >= 40 ? 'D' : 'F';
+  const counts = { high: 0, medium: 0, low: 0 };
+  for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
+
   return {
     available: true,
-    results: organic.slice(0, 8),
-    resultCount: organic.length,
+    source: fetched.source,
+    statusCode: fetched.statusCode || null,
+    https: pageIsHttps,
+    score,
+    grade,
+    counts,
+    stats: {
+      headerChecksPassed: checksPassed,
+      headerChecksTotal: SEC_HEADER_CHECKS.length,
+      missingHeaders,
+      cookiesAnalyzed: cookies.analyzed,
+      cookiesInsecure: cookies.insecure,
+      mixedContentActive: mixed.scriptLike,
+      mixedContentPassive: mixed.passive,
+      libraries: libs,
+      disclosed,
+      inlineEventHandlers: inlineHandlers,
+      passwordFormOverHttp: forms.passwordOverHttp,
+      externalFormAction: forms.externalAction,
+    },
+    findings: findings.sort((a, b) => {
+      const order = { high: 0, medium: 1, low: 2, info: 3 };
+      return (order[a.severity] ?? 9) - (order[b.severity] ?? 9);
+    }),
   };
 }
 
@@ -619,7 +1030,8 @@ const AI_FACTORS = [
   { key: 'obfuscated_url', name: 'Obfuscated URL structure' },
   { key: 'insecure_transport', name: 'Insecure (HTTP) transport' },
   { key: 'suspicious_content', name: 'Suspicious page content' },
-  { key: 'poor_web_reputation', name: 'Poor web reputation' },
+  { key: 'vulnerable_page', name: 'Vulnerable page configuration' },
+  { key: 'outdated_software', name: 'Outdated or vulnerable software' },
 ];
 
 async function jevAsk(stateStr, questions) {
@@ -655,7 +1067,7 @@ async function jevAsk(stateStr, questions) {
   return res.json().catch(() => null);
 }
 
-async function aiVerdictScan(urlHref, trace, engines, web) {
+async function aiVerdictScan(urlHref, trace, engines, security, fetchedPage) {
   if (!CONFIG.aiKey) return { error: 'AI verdict is not configured on this deployment' };
 
   const hops = (trace && trace.hops) || [];
@@ -668,16 +1080,29 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
           .map((e) => `${e.engine}: ${e.result || e.category}`)
       : [];
 
+  // readable text excerpt of the final page (tags stripped) — real content evidence
+  // for the AI. Prefer the page fetched for the vulnerability scan (anti-bot bypassed),
+  // fall back to the tracer's own capture.
+  let pageText = null;
+  const rawHtml = (fetchedPage && fetchedPage.body) || final._html || '';
+  if (rawHtml) {
+    pageText = rawHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 2500);
+    if (!pageText) pageText = null;
+  }
+
   const state = {
     kind: 'link-safety scan report',
     scannedUrl: urlHref,
-    webResults:
-      web && !web.error
-        ? {
-            resultCount: web.resultCount,
-            topResults: web.results.slice(0, 6).map((r) => ({ title: r.title, source: r.source, description: r.description.slice(0, 200) })),
-          }
-        : { unavailable: true, reason: (web && web.error) || null },
+    credentialsInUrl: !!(trace && trace.credentialsInUrl),
     redirectTrace: {
       hopCount: trace && trace.hopCount,
       distinctHosts: trace && trace.distinctHosts,
@@ -700,6 +1125,7 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
               description: final.page.description || null,
               hasPasswordLoginForm: !!final.page.hasPasswordInput,
               metaRefreshTarget: final.page.metaRefreshTarget || null,
+              visibleTextExcerpt: pageText,
             }
           : null,
       finalHopError: final.error || null,
@@ -710,9 +1136,31 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
             verdict: engines.verdict,
             stats: engines.stats,
             communityReputation: engines.reputation,
+            // vendor site-categories (e.g. "phishing", "malware") — strong threat-type signal
+            siteCategories: Object.values(engines.categories || {})
+              .filter((c) => typeof c === 'string' && c && c.toLowerCase() !== 'uncategorized')
+              .slice(0, 10),
             flagged: flaggedEngines,
           }
         : { unavailable: true, reason: (engines && engines.error) || null },
+    vulnerabilityAssessment:
+      security && !security.error
+        ? {
+            grade: security.grade,
+            score: security.score,
+            https: security.https,
+            findingCount: security.counts,
+            findings: security.findings.slice(0, 12).map((f) => ({ severity: f.severity, category: f.category, title: f.title })),
+            signals: {
+              insecureCookies: security.stats.cookiesInsecure,
+              activeMixedContent: security.stats.mixedContentActive,
+              passwordFormOverHttp: security.stats.passwordFormOverHttp,
+              externalFormAction: security.stats.externalFormAction,
+              outdatedLibraries: security.stats.libraries,
+              technologyDisclosed: security.stats.disclosed,
+            },
+          }
+        : { unavailable: true, reason: (security && security.error) || null },
   };
 
   const questions = {
@@ -723,6 +1171,26 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
         safe: 'No credible signs of malicious or deceptive activity',
         caution: 'Some risk indicators are present, or the destination cannot be fully verified',
         unsafe: 'Strong indicators of phishing, malware, scam, or deceptive activity',
+      },
+    },
+    threat: {
+      type: 'choice',
+      instructions:
+        'Considering ALL evidence in this report — security-engine flags and site categories, the page title and its visible text content, the domain, the URL structure, the redirect chain, and the vulnerability assessment — classify the specific threat this link poses to a user who opens it. Choose the single best fit.',
+      criteria: {
+        none: 'No specific threat — the evidence does not point to any of the threat types below',
+        phishing:
+          'Credential phishing — a fake or spoofed login page, brand impersonation, or urgent pressure to enter passwords, card numbers, or account details (e.g. "your account will be suspended")',
+        scam:
+          'Scam or fraud — fake shops, too-good-to-be-true offers, prize/lottery/investment fraud, fake services that take payment and deliver nothing',
+        malware:
+          'Malware distribution — the page serves malicious downloads, drive-by exploits, or malicious scripts that infect visitors',
+        fake_download:
+          'Misleading download — the page pushes suspicious or unwanted downloads, fake "update required" installers, or cracked-software bundles',
+        adult_spam:
+          'Adult content or spam farm — sexual content, aggressive advertising, clickbait, or low-value content farms',
+        counterfeit:
+          'Counterfeit or unauthorized commerce — knock-off goods, unlicensed streaming, or otherwise illicit merchandise',
       },
     },
     risk: {
@@ -745,8 +1213,13 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
         'The URL structure is obfuscated or suspicious — embedded credentials, an IP-literal host, excessive random-looking subdomains, an abused shortener, or a suspicious file path or query string',
     },
     insecure_transport: { type: 'noul', instructions: 'Part or all of the navigation happens over plain HTTP where HTTPS should be used, or HTTPS is downgraded mid-chain' },
-    suspicious_content: { type: 'noul', instructions: 'The final page title, description, or password-form signals suggest phishing, credential harvesting, scams, or other harmful content' },
-    poor_web_reputation: { type: 'noul', instructions: 'Independent web search results about this domain suggest scams, fraud, malware, spam, or a flood of user complaints' },
+    suspicious_content: { type: 'noul', instructions: 'The final page title, visible text, or password-form signals suggest phishing, credential harvesting, scams, or other harmful content' },
+    vulnerable_page: {
+      type: 'noul',
+      instructions:
+        'The final page has exploitable weaknesses — insecure cookies, active mixed content, a password form over HTTP, or missing security-relevant response headers',
+    },
+    outdated_software: { type: 'noul', instructions: 'The final page runs outdated or vulnerable software components with publicly known CVEs (e.g. an old jQuery or Bootstrap version)' },
   };
 
   const json = await jevAsk(JSON.stringify(state), questions);
@@ -759,6 +1232,48 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
   const riskScore = typeof risk.score === 'number' ? Math.max(0, Math.min(1, risk.score / 4)) : null;
   const confidence = typeof choice.confidence === 'number' ? choice.confidence : null;
 
+  // ---- threat-type classification ----
+  const THREAT_LABELS = {
+    none: null, // no threat → not surfaced as one
+    phishing: 'Phishing — credential harvesting',
+    scam: 'Scam / fraud',
+    malware: 'Malware distribution',
+    fake_download: 'Misleading download',
+    adult_spam: 'Adult / spam content',
+    counterfeit: 'Counterfeit / illicit commerce',
+  };
+  const threatAns = a.threat || {};
+  let threat = Object.prototype.hasOwnProperty.call(THREAT_LABELS, threatAns.choice) ? threatAns.choice : 'none';
+  let threatAdjusted = false;
+
+  // guardrail: engine site-categories are ground truth for the threat type — if
+  // several vendors categorize the site (e.g. "phishing"), that wins over the AI's guess
+  if (engines && !engines.error && engines.categories) {
+    const cats = Object.values(engines.categories)
+      .map((c) => String(c || '').toLowerCase())
+      .filter(Boolean);
+    const count = (pred) => cats.filter(pred).length;
+    let forced = null;
+    if (count((c) => c.includes('phish')) >= 2) forced = 'phishing';
+    else if (count((c) => c.includes('malware') || c.includes('malicious')) >= 2) forced = 'malware';
+    else if (count((c) => c.includes('fraud') || c.includes('scam')) >= 2) forced = 'scam';
+    if (forced && threat !== forced) {
+      threat = forced;
+      threatAdjusted = true;
+    }
+  }
+
+  const threatLabel = THREAT_LABELS[threat] || null;
+  const threatConfidence = threatAns.confidence !== undefined && typeof threatAns.confidence === 'number' ? threatAns.confidence : null;
+  const threatProbabilities =
+    threatAns.probabilities && typeof threatAns.probabilities === 'object'
+      ? Object.entries(threatAns.probabilities)
+          .filter(([k, v]) => k !== 'none' && typeof v === 'number' && v >= 0.05)
+          .sort((x, y) => y[1] - x[1])
+          .slice(0, 3)
+          .map(([k, v]) => ({ type: k, value: v }))
+      : [];
+
   // code guardrail: never let the AI under-call a clearly-flagged URL
   let adjusted = false;
   const mal = engines && !engines.error ? engines.stats.malicious || 0 : 0;
@@ -766,8 +1281,20 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
     verdict = 'caution';
     adjusted = true;
   }
+  // guardrail 2: a badly vulnerable page (many high-severity findings) is a real risk
+  // to visitors even if nothing is malicious — never call it plainly "safe"
+  const highFindings = security && !security.error ? security.counts.high || 0 : 0;
+  if (highFindings >= 2 && verdict === 'safe') {
+    verdict = 'caution';
+    adjusted = true;
+  }
   if (mal >= 5 && verdict !== 'unsafe') {
     verdict = 'unsafe';
+    adjusted = true;
+  }
+  // guardrail 3: a concrete threat type other than "none" is incompatible with a "safe" verdict
+  if (threat !== 'none' && verdict === 'safe') {
+    verdict = 'caution';
     adjusted = true;
   }
 
@@ -778,7 +1305,7 @@ async function aiVerdictScan(urlHref, trace, engines, web) {
     .filter((f) => f.value !== null)
     .sort((x, y) => y.value - x.value);
 
-  return { verdict, adjusted, riskScore, confidence, factors };
+  return { verdict, adjusted, riskScore, confidence, factors, threat, threatLabel, threatConfidence, threatProbabilities, threatAdjusted };
 }
 
 // ---------------------------------------------------------------------------
@@ -811,38 +1338,71 @@ app.get('/api/config', (req, res) =>
     aiVerdict: Boolean(CONFIG.aiKey),
     securityEngines: Boolean(CONFIG.vtKey),
     imageAnalysis: true,
-    webSearch: Boolean(CONFIG.apifyToken),
+    reverseImage: Boolean(CONFIG.apifyToken),
+    pageSecurity: Boolean(CONFIG.bdKey),
     maxUploadMb: MAX_BODY_MB,
     maxHops: MAX_HOPS,
   })
 );
 
+// NDJSON streaming scan — the client reads newline-delimited events as each
+// phase completes, driving the progress bar:
+//   {"phase":"start","url":…} → {"phase":"trace",…} → {"phase":"engines",…}
+//   → {"phase":"page",…} → {"phase":"ai",…} → {"phase":"done",…}
 app.post(
   '/api/scan/url',
   wrap(async (req, res) => {
     const url = normalizeInputUrl(req.body && req.body.url);
-    const [traceR, enginesR, webR] = await Promise.allSettled([traceUrl(url), vtScanUrl(url), domainWebResults(url.hostname)]);
-    const trace = traceR.status === 'fulfilled' ? traceR.value : { error: (traceR.reason && traceR.reason.message) || 'Trace failed', hops: [] };
-    const engines = enginesR.status === 'fulfilled' ? enginesR.value : { error: (enginesR.reason && enginesR.reason.message) || 'Security engine scan failed' };
-    const web = webR.status === 'fulfilled' ? webR.value : { error: (webR.reason && webR.reason.message) || 'Web search failed' };
+    res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('x-accel-buffering', 'no');
+    res.flushHeaders();
+    const send = (obj) => res.write(JSON.stringify(obj) + '\n');
 
+    send({ phase: 'start', url: url.href });
+
+    // phase 1 — trace the redirect path
+    let trace;
+    try {
+      trace = await traceUrl(url);
+    } catch (e) {
+      trace = { error: (e && e.message) || 'Trace failed', hops: [] };
+    }
+    send({ phase: 'trace', trace: stripTraceInternal(trace) });
+
+    // phase 2 (parallel) — security engines + page fetch & vulnerability assessment
+    const finalUrl = (trace.hops && trace.hops.length && trace.hops[trace.hops.length - 1].url) || url.href;
+    const [enginesR, pageR] = await Promise.allSettled([vtScanUrl(url), fetchPageForAnalysis(finalUrl, trace)]);
+    const engines = enginesR.status === 'fulfilled' ? enginesR.value : { error: (enginesR.reason && enginesR.reason.message) || 'Security engine scan failed' };
+    send({ phase: 'engines', engines });
+
+    let security;
+    const fetched = pageR.status === 'fulfilled' ? pageR.value : { ok: false, source: 'tracer', headers: {}, body: '', error: 'Page fetch failed' };
+    if (fetched.ok || (fetched.body && fetched.headers && Object.keys(fetched.headers).length)) {
+      try {
+        security = analyzePageSecurity(finalUrl, fetched);
+        if (!fetched.ok && fetched.error) security.error = fetched.error;
+      } catch (e) {
+        security = { error: (e && e.message) || 'Page security assessment failed' };
+      }
+    } else {
+      security = { error: fetched.error || 'Page security assessment unavailable' };
+    }
+    send({ phase: 'page', security });
+
+    // phase 3 — AI verdict over the full report
     let ai = { error: 'AI verdict is not configured on this deployment' };
     if (CONFIG.aiKey) {
       try {
-        ai = await aiVerdictScan(url.href, trace, engines, web);
+        ai = await aiVerdictScan(url.href, trace, engines, security, fetched);
       } catch (e) {
         ai = { error: (e && e.message) || 'AI verdict failed' };
       }
     }
+    send({ phase: 'ai', ai });
 
-    res.json({
-      url: url.href,
-      scannedAt: new Date().toISOString(),
-      trace,
-      engines,
-      web,
-      ai,
-    });
+    send({ phase: 'done', url: url.href, scannedAt: new Date().toISOString() });
+    res.end();
   })
 );
 
@@ -915,7 +1475,7 @@ app.post(
       sourceUrl
         ? CONFIG.apifyToken
           ? reverseImageSearch(sourceUrl)
-          : Promise.resolve({ error: 'Web search is not configured on this deployment' })
+          : Promise.resolve({ error: 'Reverse-image search is not configured on this deployment' })
         : Promise.resolve({
             error:
               'Reverse-image search works with public image URLs — paste the image’s URL in the field above to find every page using it. Uploaded files still get the full AI analysis.',
@@ -939,6 +1499,15 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.ht
 app.use((err, req, res, next) => {
   const status = err.status || 500;
   if (status === 500) console.error(err);
+  if (res.headersSent) {
+    // streaming response already started — close it with an NDJSON error event
+    try {
+      res.write(JSON.stringify({ phase: 'error', error: err.message || 'Internal server error' }) + '\n');
+    } catch {
+      /* connection gone */
+    }
+    return res.end();
+  }
   res.status(status).json({ error: err.message || 'Internal server error' });
 });
 
@@ -946,7 +1515,10 @@ app.listen(PORT, () => {
   console.log(`TraceLens listening on port ${PORT}`);
   console.log(`  VirusTotal: ${CONFIG.vtKey ? 'configured' : 'NOT configured (set VT_API_KEY)'}`);
   console.log(
-    `  Web search (Apify): ${CONFIG.apifyToken ? `configured (RIS actor: ${CONFIG.apifyRisActor}, search actor: ${CONFIG.apifySearchActor})` : 'NOT configured (set APIFY_API_TOKEN)'}`
+    `  Reverse-image search (Apify): ${CONFIG.apifyToken ? `configured (actor: ${CONFIG.apifyRisActor})` : 'NOT configured (set APIFY_API_TOKEN)'}`
+  );
+  console.log(
+    `  Page security (Bright Data): ${CONFIG.bdKey ? `configured (zone: ${CONFIG.bdZone})` : 'NOT configured (set BRIGHTDATA_API_KEY) — falls back to the tracer’s own page capture'}`
   );
   console.log(`  AI verdict (Jev): ${CONFIG.aiKey ? 'configured' : 'NOT configured (set TYPESAFE_API_KEY)'}`);
   console.log(`  PhotoScan: ${CONFIG.photoscanUrl}`);

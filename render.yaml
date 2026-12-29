@@ -17,13 +17,13 @@ services:
         sync: false
       - key: APIFY_API_TOKEN
         sync: false
+      - key: BRIGHTDATA_API_KEY
+        sync: false
       - key: TYPESAFE_API_KEY
         sync: false
       # Optional tuning:
       - key: APIFY_RIS_ACTOR
         value: omkar-cloud~google-reverse-image-search
-      - key: APIFY_SEARCH_ACTOR
-        value: apify~google-search-scraper
       - key: PHOTOSCAN_URL
         value: https://photoscan-2j9p.zai-ai.site
       - key: MAX_UPLOAD_MB

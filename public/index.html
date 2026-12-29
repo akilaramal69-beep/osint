@@ -65,6 +65,17 @@
       </form>
       <div class="status-line" id="urlStatus" role="status" aria-live="polite"></div>
 
+      <div id="scanProgress" class="scan-progress" hidden>
+        <div class="sp-steps">
+          <div class="sp-step" data-step="trace"><i></i><span>Tracing path</span></div>
+          <div class="sp-step" data-step="engines"><i></i><span>Security engines</span></div>
+          <div class="sp-step" data-step="page"><i></i><span>Page vulnerability scan</span></div>
+          <div class="sp-step" data-step="ai"><i></i><span>AI verdict</span></div>
+        </div>
+        <div class="sp-bar"><b></b></div>
+        <div class="sp-status" id="spStatus">Starting…</div>
+      </div>
+
       <div id="urlLimitedWarning" class="notice amber" hidden>
         <strong>Limited mode.</strong> Some analysis services aren’t configured on this deployment — results may be partial.
       </div>
@@ -98,12 +109,12 @@
           </article>
         </div>
 
-        <article class="card wide" id="webResultsCard">
+        <article class="card wide" id="securityCard">
           <div class="card-head">
-            <h3>What the web says</h3>
-            <span class="muted small" id="webResultsCount"></span>
+            <h3>Page security assessment</h3>
+            <span class="chip" id="secSourceChip" hidden></span>
           </div>
-          <div id="webResultsBody"></div>
+          <div id="securityBody"></div>
         </article>
 
         <article class="card wide">

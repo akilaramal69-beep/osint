@@ -11,10 +11,11 @@
 ## Features
 
 ### 🔗 Link Scanner
-- **AI safety verdict** — an independent AI layer reads the full scan report (trace, engine results, page signals, web results) and returns a **Safe / Caution / Unsafe** verdict with a confidence score, a 5-level risk meter, and per-factor findings (flagged engines, cross-domain redirects, lookalike domains, obfuscated URLs, insecure transport, suspicious content, poor web reputation). A code guardrail ensures the AI can never under-call a URL that many engines flagged.
+- **AI safety verdict & threat classification** — an independent AI layer reads the full scan report (trace, engine results and their site categories, page signals and visible content, and the vulnerability assessment) and returns a **Safe / Caution / Unsafe** verdict with a confidence score, a 5-level risk meter, per-factor findings, and a **specific threat type**: phishing, scam/fraud, malware distribution, misleading download, adult/spam, or counterfeit — with its own confidence and the alternatives the AI weighed. It reads a **text excerpt of the actual page content**, and engine site-categories act as ground truth for the threat type (multiple vendors categorizing the site as "phishing" overrides the AI's guess). Code guardrails ensure the AI can never under-call a URL that many engines flagged, a page with multiple high-severity vulnerabilities, or a link with a concrete classified threat.
 - **Security engine verdict** — 70+ AV engines: malicious/suspicious/harmless counts, community reputation, per-engine results with an "only flagged" filter.
-- **What the web says** — live web-search results for the scanned domain (top pages, sources, snippets), so you can see reputation, complaints and context at a glance. The AI verdict also weighs this ("Poor web reputation" factor).
-- **Redirect-path tracing** — the server follows the URL hop-by-hop (DNS → status code → `Location` header → final page), collecting IP, server software, content type, TLS state and page metadata. The tracer also detects **password login forms** (credential-harvesting signal), **client-side meta-refresh redirects**, **raw-IP hosts**, **punycode/IDN homograph domains**, **cross-domain redirect counts**, and HTTPS downgrades.
+- **Page security assessment** — the final page is fetched through Bright Data's network (Fetch API — no zone needed, free tier — or a Web Unlocker zone when configured) and passively scanned for vulnerabilities: **OWASP secure headers** (HSTS, CSP, clickjacking protection, nosniff, Referrer-Policy, Permissions-Policy), **cookie security flags** (Secure/HttpOnly/SameSite), **mixed content** (script/iframe over HTTP on HTTPS pages), **outdated software** (jQuery < 3.5 incl. CVE-2020-11022/23 & CVE-2019-11358, Bootstrap < 3.4 CVE-2019-8331), **forms & TLS** (password forms over HTTP, external form targets — a phishing-kit signal), **info disclosure** (server/powered-by banners) and **risky inline JS** (eval/document.write). Results are scored 0–100 with a letter grade and severity-ranked findings. If the page fetch fails, the scan falls back to the tracer's own page capture automatically.
+- **Scan progress bar** — the scan streams phase-by-phase (tracing → engines → page scan → AI verdict), so you always see exactly what's running and what's done.
+- **Redirect-path tracing** — the server follows the URL hop-by-hop (DNS → status code → `Location` header → final page), collecting IP, server software, content type, TLS state and page metadata. The tracer also detects **password login forms** (credential-harvesting signal), **client-side meta-refresh redirects**, **raw-IP hosts**, **punycode/IDN homograph domains**, **cross-domain redirect counts**, credentials embedded in the URL, and HTTPS downgrades.
 - **Animated browser replay** — a lightweight built-in browser mockup plays the traced path back to you: typewriter URL bar, loading progress, redirect arrows, and a slide for every hop. Play / pause / step / jump to any hop, adjustable speed (0.5×–4×).
 - **Path diagram** — a static vertical map of the whole chain for at-a-glance review.
 
@@ -46,14 +47,15 @@ The app runs with **zero API keys** — path tracing and the UI work immediately
 | Env var | Where to get it | Free tier |
 |---|---|---|
 | `VT_API_KEY` | [virustotal.com](https://www.virustotal.com/gui/my-api) | 4 lookups/min · 500/day |
-| `APIFY_API_TOKEN` | [console.apify.com/settings/integrations](https://console.apify.com/settings/integrations) — powers **web results**, **reverse-image search** and the AI's web-reputation factor | $5 usage credit/month ≈ 2,000 reverse-image searches |
+| `APIFY_API_TOKEN` | [console.apify.com/settings/integrations](https://console.apify.com/settings/integrations) — powers **reverse-image search** | $5 usage credit/month ≈ 2,000 searches |
+| `BRIGHTDATA_API_KEY` | [brightdata.com](https://brightdata.com/) → Account Settings → API key — powers the **page vulnerability scan** (Fetch API, no zone needed) | 5,000 requests/month |
 | `TYPESAFE_API_KEY` | [console.typesafe.ai](https://console.typesafe.ai/home) — powers the AI safety verdict (Jev) | see console |
 | `PHOTOSCAN_URL` | *(optional)* image-analysis endpoint override | defaults to the hosted service |
 
 Run with keys locally:
 
 ```bash
-VT_API_KEY=xxx APIFY_API_TOKEN=yyy TYPESAFE_API_KEY=zzz npm start
+VT_API_KEY=xxx APIFY_API_TOKEN=yyy BRIGHTDATA_API_KEY=zzz TYPESAFE_API_KEY=www npm start
 ```
 
 ### Optional settings
@@ -63,16 +65,16 @@ VT_API_KEY=xxx APIFY_API_TOKEN=yyy TYPESAFE_API_KEY=zzz npm start
 | `PORT` | `3000` | HTTP port (Render sets this automatically) |
 | `JEVAI_MODEL` | `jev-latest` | AI verdict model alias |
 | `APIFY_RIS_ACTOR` | `omkar-cloud~google-reverse-image-search` | Reverse-image-search actor |
-| `APIFY_SEARCH_ACTOR` | `apify~google-search-scraper` | Web-search actor (domain results) |
+| `BRIGHTDATA_UNLOCKER_ZONE` | *(unset)* | Optional — set to your Web Unlocker zone's name for full-fidelity headers; the default Fetch API needs no zone |
 | `MAX_UPLOAD_MB` | `15` | Max image size |
 | `TRACE_MAX_HOPS` | `10` | Max redirects followed per trace (capped at 20) |
 | `RATE_LIMIT_PER_MIN` | `40` | API requests per client IP per minute |
 | `PHOTOSCAN_PROMPT` | *(built-in)* | Custom image-analysis prompt |
 
-Every failed web-search call logs the exact diagnosis for the deployer:
+Every failed page-scan call logs the exact diagnosis for the deployer:
 
 ```
-[web-search] actor omkar-cloud~google-reverse-image-search failed: HTTP 401 ...
+[page-scan] unlocker failed: HTTP 401 ...
 ```
 
 The on-page message stays white-labeled and points the deployer here.
@@ -95,6 +97,7 @@ The on-page message stays white-labeled and points the deployer here.
    |---|---|
    | `VT_API_KEY` | your VirusTotal key |
    | `APIFY_API_TOKEN` | your Apify API token |
+   | `BRIGHTDATA_API_KEY` | your Bright Data API key (page vuln scan) |
    | `TYPESAFE_API_KEY` | your AI-verdict key |
 
 4. **Create Web Service** → wait for the build → open your `onrender.com` URL. Done.
@@ -110,12 +113,11 @@ render blueprint launch  # from the repo root — prompts you for the env keys
 
 The blueprint marks the API keys as `sync: false`, so Render asks for them at launch and never commits them to the repo.
 
-### Web search setup (Apify)
+### Reverse-image search setup (Apify)
 
-The web features — "What the web says" on the link scanner, reverse-image search on the image scanner, and the AI's web-reputation factor — run on [Apify](https://apify.com) actors:
+Reverse-image search on the image scanner runs on [Apify](https://apify.com) actors:
 
 - **Reverse-image search**: the *Google Reverse Image Search* actor finds **every page using a given image** — title, link, source, domain, date and image size (up to 400 pages per picture).
-- **Web results**: the official *Google Search Results* actor fetches what the web says about the scanned domain.
 
 **Setup (2 minutes, no credit card):**
 
@@ -123,7 +125,7 @@ The web features — "What the web says" on the link scanner, reverse-image sear
 2. Copy your API token: [console.apify.com/settings/integrations](https://console.apify.com/settings/integrations) → **API tokens**.
 3. Set `APIFY_API_TOKEN` on Render → Environment → **Save & Deploy**. That's it — no zones, no proxies, no extra credentials.
 
-**How it's billed:** each reverse-image search runs one actor call for one image URL; each link scan runs one web-search actor call. The $5 monthly free credit covers roughly 2,000 of them combined; unused credit resets monthly. Live scraping means a reverse-image search can take up to ~2–4 minutes — the UI shows progress and results arrive when ready.
+**How it's billed:** each reverse-image search runs one actor call for one image URL. The $5 monthly free credit covers roughly 2,000 of them; unused credit resets monthly. Live scraping means a reverse-image search can take up to ~2–4 minutes — the UI shows progress and results arrive when ready.
 
 **Reverse-image search needs a public image URL.** Paste the image's URL in the URL field of the image scanner. Uploaded files (drag & drop) get the full AI content analysis, but the reverse-image card explains that a URL is needed for the web lookup (the search backend looks pictures up by URL — it has no way to receive an uploaded file).
 
@@ -141,46 +143,77 @@ curl -sS -X POST "https://api.apify.com/v2/acts/omkar-cloud~google-reverse-image
 |---|---|---|
 | `HTTP 401/403` | Wrong or expired token | Re-copy it from console.apify.com → Settings → Integrations and redeploy. |
 | `HTTP 402` | Out of usage credit | Top up at [apify.com/pricing](https://apify.com/pricing) or wait for the monthly free-credit reset. |
-| `HTTP 404` | Actor ID override is wrong | Restore the defaults (`omkar-cloud~google-reverse-image-search`, `apify~google-search-scraper`) and redeploy. |
-| `HTTP 400` (rejected run) | The actor rejected the input | This is fixed in the current build (the search actor needs `queries` as a plain string — older builds sent an array). Redeploy the latest zip. If it persists, the `[web-search]` log line shows the exact reason. |
+| `HTTP 404` | Actor ID override is wrong | Restore the default (`omkar-cloud~google-reverse-image-search`) and redeploy. |
 | `HTTP 408/500` or timeout | Actor run took too long or crashed | Retry — cold-started actors can take a couple of minutes; the wait budget is ~4.8 minutes. |
+
+### Page vulnerability scan setup (Bright Data)
+
+The link scanner's security assessment fetches the final page through Bright Data's network and analyzes it. **The default path uses the Fetch API, which needs no zone at all** — just your API key — so it works on the free tier out of the box. It returns the full page HTML (with anti-bot unblocking handled for you); response headers for the header-based checks come from the tracer's own final-hop capture of the same page.
+
+If you ever create a **Web Unlocker zone** (higher fidelity — real response headers including `Set-Cookie`), set `BRIGHTDATA_UNLOCKER_ZONE` to its name and the scan will use it automatically, falling back to the Fetch API if it fails.
+
+**Setup (2 minutes, no credit card, no zone needed):**
+
+1. Sign up at [brightdata.com](https://brightdata.com/) — the free tier includes 5,000 requests/month, no card required.
+2. **Account Settings → API key** — copy the default key (shown only once).
+3. Set `BRIGHTDATA_API_KEY` on Render → Environment → **Save & Deploy**. That's it.
+
+**Verifying your key works** — a `200` with a JSON array means everything is set up:
+
+```bash
+curl -sS -X POST "https://api.brightdata.com/datasets/v3/scrape?dataset_id=gd_m6gjtfmeh43we6cqc" \
+  -H "Authorization: Bearer YOUR_KEY" -H "Content-Type: application/json" \
+  -d '{"input":[{"url":"https://example.com"}]}'
+```
+
+**Optional — Web Unlocker zone (full-fidelity headers):** control panel → zones → **Add zone** → **Web Unlocker API**, then set `BRIGHTDATA_UNLOCKER_ZONE` to its name. When set, the scan tries the zone first (it returns `status_code`, full `headers`, and `body`) and falls back to the Fetch API on failure.
+
+**Common errors** (check Render logs for `[page-scan]`):
+
+| On-page symptom / log | Meaning | Fix |
+|---|---|---|
+| `HTTP 401/403` | Wrong or expired API key | Re-copy it from Account Settings → API key and redeploy. |
+| `HTTP 402/429` | Out of credits or rate limit | Free credits reset monthly; check your balance in the control panel. |
+| Zone error (`HTTP 400`) after setting `BRIGHTDATA_UNLOCKER_ZONE` | No Web Unlocker zone with that name | Fix the zone name or unset the variable (the Fetch API needs no zone) and redeploy. |
+| "Fallback used" note on the card | The page fetcher failed but the tracer's capture was analyzed anyway | See the `[page-scan]` log line for why — results are still real, just from the tracer's fetch. |
 
 ---
 
 ## API reference
 
-### `POST /api/scan/url`
+### `POST /api/scan/url` *(streaming)*
 ```json
 { "url": "http://example.com" }
 ```
-Returns:
+Responds with **NDJSON** — one JSON object per line, in phase order (this is what drives the progress bar):
 ```jsonc
-{
-  "url": "…", "scannedAt": "…",
-  "trace": {
-    "startUrl": "…", "hopCount": 2, "truncated": false,
-    "totalMs": 259, "distinctHosts": 1, "crossDomainHops": 0,
-    "usesIpHost": false, "idnHomograph": false, "privateDowngrade": false,
-    "hops": [
-      { "url": "…", "host": "…", "ip": "…", "status": 301, "redirectTo": "…",
-        "secure": true, "isIpHost": false, "server": "…", "contentType": "…", "ms": 104,
-        "page": { "title": "…", "description": "…", "favicon": "…",
-                  "hasPasswordInput": false, "metaRefreshTarget": null } }
-    ]
-  },
-  "engines": { "verdict": "clean", "stats": { … }, "reputation": 50, "engines": [ … ] },
-  "web": { "available": true, "resultCount": 42, "results": [ { "title", "link", "source", "description", "rank" } ] },
-  "ai": {
-    "verdict": "safe",            // safe | caution | unsafe
-    "adjusted": false,           // true if the code guardrail raised the verdict
-    "riskScore": 0.15,            // 0–1
-    "confidence": 0.86,           // 0–1
-    "factors": [ { "name": "Obfuscated URL structure", "value": 0.02 }, … ]
-  }
-}
+{"phase":"start","url":"…"}
+{"phase":"trace","trace":{ "startUrl":"…","hopCount":2,"truncated":false,"totalMs":259,
+  "distinctHosts":1,"crossDomainHops":0,"usesIpHost":false,"idnHomograph":false,
+  "privateDowngrade":false,"credentialsInUrl":false,
+  "hops":[ { "url":"…","host":"…","ip":"…","status":301,"redirectTo":"…","secure":true,
+    "isIpHost":false,"server":"…","contentType":"…","ms":104,
+    "page":{ "title":"…","description":"…","favicon":"…","hasPasswordInput":false,"metaRefreshTarget":null } } ] }}
+{"phase":"engines","engines":{ "verdict":"clean","stats":{…},"reputation":50,"engines":[…] }}
+{"phase":"page","security":{ "available":true,"source":"unlocker|tracer","statusCode":200,"https":true,
+  "score":0,"grade":"F","counts":{ "high":4,"medium":5,"low":7 },
+  "stats":{ "headerChecksPassed":0,"headerChecksTotal":6,"missingHeaders":[…],
+    "cookiesAnalyzed":2,"cookiesInsecure":2,"mixedContentActive":2,"mixedContentPassive":1,
+    "libraries":["jQuery 1.10.2","Bootstrap 3.3.7"],"disclosed":["Server: nginx/1.14.0"],
+    "inlineEventHandlers":1,"passwordFormOverHttp":false,"externalFormAction":true },
+  "findings":[ { "id":"…","category":"headers|cookies|transport|software|forms|disclosure|javascript",
+    "severity":"high|medium|low","title":"…","detail":"…" } ] }}
+{"phase":"ai","ai":{ "verdict":"unsafe","adjusted":false,"riskScore":0.93,"confidence":0.88,
+  "threat":"phishing","threatLabel":"Phishing — credential harvesting","threatConfidence":0.9,
+  "threatAdjusted":false,"threatProbabilities":[ { "type":"phishing","value":0.9 }, { "type":"scam","value":0.05 } ],
+  "factors":[ { "name":"Outdated or vulnerable software","value":0.8 }, … ] }}
+{"phase":"done","url":"…","scannedAt":"…"}
 ```
+A mid-stream failure emits `{"phase":"error","error":"…"}` and closes.
 
-The AI verdict runs whenever `TYPESAFE_API_KEY` is set — **even without other keys**, it judges from the trace alone (and weighs web results when they're configured).
+`threat` is one of `none`, `phishing`, `scam`, `malware`, `fake_download`, `adult_spam`, `counterfeit` — classified from the complete report (engine flags + site categories, page content, URL, redirects, vulnerabilities). When several security vendors categorize the site (e.g. "phishing"), that ground truth overrides the AI's pick and `threatAdjusted` becomes true.
+
+The AI verdict runs whenever `TYPESAFE_API_KEY` is set — **even without other keys**, it judges from the trace alone (and weighs the vulnerability assessment when it's available).
 
 ### `POST /api/scan/image`
 ```json
@@ -199,13 +232,13 @@ Either engine failing (e.g. missing key) is reported in its own `error` field �
 
 ```
 tracelens/
-├── server.js          # Express server: tracer, engines, web search, AI verdict, guards
+├── server.js          # Express server: tracer, engines, page vuln scan, AI verdict, guards
 ├── package.json       # single runtime dep (express)
 ├── render.yaml        # Render blueprint
 └── public/
     ├── index.html     # UI markup
     ├── style.css      # responsive dark theme
-    └── app.js         # UI logic incl. animated browser player
+    └── app.js         # UI logic incl. streaming progress + animated browser player
 ```
 
 ## Responsible use

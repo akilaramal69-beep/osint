@@ -16,7 +16,7 @@ const hostOf = (u) => {
 const truncateMiddle = (s, n = 56) =>
   String(s).length <= n ? String(s) : `${String(s).slice(0, n - 18)}…${String(s).slice(-14)}`;
 
-let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, webSearch: false, maxUploadMb: 15, maxHops: 10 };
+let CONFIG = { aiVerdict: false, securityEngines: false, imageAnalysis: true, reverseImage: false, pageSecurity: false, maxUploadMb: 15, maxHops: 10 };
 let lastUrlReport = null;
 let lastImageReport = null;
 let imageDataUrl = null;
@@ -30,9 +30,9 @@ async function init() {
   } catch {
     /* server down — warnings stay hidden */
   }
-  if (!CONFIG.securityEngines || !CONFIG.aiVerdict || !CONFIG.webSearch) $('#urlLimitedWarning').hidden = false;
-  if (!CONFIG.webSearch) $('#imageKeyWarning').hidden = false;
-  $('#dzHint').textContent = CONFIG.webSearch
+  if (!CONFIG.securityEngines || !CONFIG.aiVerdict || !CONFIG.pageSecurity) $('#urlLimitedWarning').hidden = false;
+  if (!CONFIG.reverseImage) $('#imageKeyWarning').hidden = false;
+  $('#dzHint').textContent = CONFIG.reverseImage
     ? `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — reverse-image search needs the image URL field below`
     : `PNG · JPG · WebP · GIF · up to ${CONFIG.maxUploadMb} MB — or paste an image URL below`;
 }
@@ -96,6 +96,103 @@ function setStatus(id, msg, kind) {
   el.innerHTML = `${kind === 'error' ? '' : '<span class="pulse"></span>'}${esc(msg)}`;
 }
 
+/* ---------------------------- scan progress bar ---------------------------- */
+
+class ProgressUI {
+  /**
+   * @param root  the .scan-progress container (with .sp-step[data-step], .sp-bar>b, .sp-status)
+   * @param steps array of {key, label, pct} — pct is the % reached when this step completes
+   */
+  constructor(root, steps) {
+    this.root = root;
+    this.steps = steps;
+    this.current = -1;
+    this._timer = null;
+  }
+
+  reset() {
+    this.stop();
+    this.current = -1;
+    $$('.sp-step', this.root).forEach((el) => el.classList.remove('active', 'done'));
+    this.setBar(0);
+    this.setStatus('Starting…');
+    this.root.hidden = false;
+  }
+
+  finish(ok = true) {
+    this.stop();
+    $$('.sp-step', this.root).forEach((el) => el.classList.add('done'));
+    this.setBar(100);
+    this.setStatus(ok ? 'Complete' : 'Failed');
+    const self = this;
+    setTimeout(() => (self.root.hidden = true), ok ? 1400 : 3500);
+  }
+
+  fail(msg) {
+    this.stop();
+    this.setStatus(msg || 'Failed', 'error');
+    const self = this;
+    setTimeout(() => (self.root.hidden = true), 3500);
+  }
+
+  /** advance to the step for `key`; the bar creeps toward its checkpoint while waiting */
+  reach(key) {
+    const idx = this.steps.findIndex((s) => s.key === key);
+    if (idx < 0) return;
+    // mark everything before this step as done
+    $$('.sp-step', this.root).forEach((el, i) => {
+      el.classList.toggle('active', i === idx);
+      el.classList.toggle('done', i < idx);
+    });
+    const label = this.steps[idx].label;
+    const next = this.steps[idx + 1];
+    this.setStatus(next ? `${label} — working…` : `${label}…`);
+    // creep the bar toward the NEXT checkpoint while the current step runs
+    const fromPct = this.steps[idx].pct;
+    const toPct = next ? next.pct : 100;
+    const ms = next ? 30000 : 20000;
+    const t0 = performance.now();
+    this.stop();
+    this._timer = setInterval(() => {
+      const t = Math.min(1, (performance.now() - t0) / ms);
+      // asymptotic creep: fast at first, slows as it approaches the checkpoint
+      const eased = (1 - Math.exp(-2.5 * t)) * 0.92;
+      this.setBar(fromPct + (toPct - fromPct) * eased);
+    }, 100);
+    this.setBar(fromPct);
+  }
+
+  stop() {
+    if (this._timer) clearInterval(this._timer);
+    this._timer = null;
+  }
+
+  setBar(pct) {
+    $('b', this.root).style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  }
+
+  setStatus(msg, kind) {
+    const el = $('.sp-status', this.root);
+    el.textContent = msg || '';
+    el.className = `sp-status ${kind || ''}`;
+  }
+}
+
+let urlProgress = null;
+function getUrlProgress() {
+  if (!urlProgress) {
+    urlProgress = new ProgressUI($('#scanProgress'), [
+      { key: 'trace', label: 'Tracing path', pct: 25 },
+      { key: 'engines', label: 'Checking security engines', pct: 55 },
+      { key: 'page', label: 'Scanning page for vulnerabilities', pct: 80 },
+      { key: 'ai', label: 'Forming AI verdict', pct: 95 },
+    ]);
+  }
+  return urlProgress;
+}
+
+/* ---------------------------- streaming URL scan ---------------------------- */
+
 async function scanUrl() {
   const url = $('#urlInput').value.trim();
   if (!url) {
@@ -104,21 +201,91 @@ async function scanUrl() {
   }
   setBusy($('#urlScanBtn'), true, 'Scanning…');
   $('#urlResults').hidden = true;
-  setStatus('#urlStatus', 'Scanning security engines, tracing the link path like a browser, and forming the AI verdict…');
+  setStatus('#urlStatus', 'Scanning…');
   $('#urlInput').value = url;
+  const progress = getUrlProgress();
+  progress.reset();
 
+  const phases = {};
   try {
     const r = await fetch('/api/scan/url', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url }),
     });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || `Server error ${r.status}`);
-    lastUrlReport = data;
-    renderUrlResults(data);
-    setStatus('#urlStatus', `Scan complete — traced ${data.trace.hopCount} hop${data.trace.hopCount === 1 ? '' : 's'}.`);
+
+    // non-streaming error (e.g. invalid URL) — plain JSON body
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      throw new Error(data.error || `Server error ${r.status}`);
+    }
+
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let doneEvent = null;
+
+    const handleLine = (line) => {
+      if (!line) return;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      switch (ev.phase) {
+        case 'start':
+          break;
+        case 'trace':
+          phases.trace = ev.trace;
+          progress.reach('engines');
+          break;
+        case 'engines':
+          phases.engines = ev.engines;
+          progress.reach('page');
+          break;
+        case 'page':
+          phases.security = ev.security;
+          progress.reach('ai');
+          break;
+        case 'ai':
+          phases.ai = ev.ai;
+          break;
+        case 'done':
+          doneEvent = ev;
+          break;
+        case 'error':
+          throw new Error(ev.error || 'Scan failed');
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        handleLine(buffer.slice(0, idx).trim());
+        buffer = buffer.slice(idx + 1);
+      }
+    }
+    handleLine(buffer.trim());
+
+    if (!phases.trace) throw new Error('Scan failed — no response from server');
+    const report = {
+      url: (doneEvent && doneEvent.url) || url,
+      scannedAt: (doneEvent && doneEvent.scannedAt) || new Date().toISOString(),
+      trace: phases.trace,
+      engines: phases.engines || { error: 'Security engine scan failed' },
+      security: phases.security || { error: 'Page security assessment unavailable' },
+      ai: phases.ai || { error: 'AI verdict is not configured on this deployment' },
+    };
+    lastUrlReport = report;
+    renderUrlResults(report);
+    progress.finish(true);
+    setStatus('#urlStatus', `Scan complete — traced ${report.trace.hopCount} hop${report.trace.hopCount === 1 ? '' : 's'}.`);
   } catch (err) {
+    progress.fail('Failed');
     setStatus('#urlStatus', err.message, 'error');
   } finally {
     setBusy($('#urlScanBtn'), false);
@@ -129,7 +296,7 @@ function renderUrlResults(data) {
   renderAi(data.ai);
   renderVerdict(data.engines);
   renderTargetSummary(data.trace);
-  renderWebResults(data.web);
+  renderSecurity(data.security);
   const player = new TracePlayer(data.trace, $('#playerMount'));
   player.start();
   renderPathDiagram(data.trace);
@@ -139,6 +306,16 @@ function renderUrlResults(data) {
 }
 
 /* ---------------------------- AI verdict card ---------------------------- */
+
+/* threat-type presentation (server sends a label already; this adds icons/subtext) */
+const THREAT_PRESENTATION = {
+  phishing: { icon: '🎣', cls: 'red', desc: 'A fake or spoofed page designed to steal credentials — do not enter any login, card, or account details.' },
+  scam: { icon: '💰', cls: 'red', desc: 'Fraudulent offer or service — fake shops, prizes, or investments that take money and deliver nothing.' },
+  malware: { icon: '☣️', cls: 'red', desc: 'The page distributes malware — opening it can infect your device. Do not visit, even out of curiosity.' },
+  fake_download: { icon: '📥', cls: 'amber', desc: 'Misleading download — fake “update required” installers or bundled unwanted software. Don’t run anything from this page.' },
+  adult_spam: { icon: '🚫', cls: 'amber', desc: 'Adult content or spam farm — aggressive ads, clickbait, or low-value content.' },
+  counterfeit: { icon: '🏷️', cls: 'amber', desc: 'Counterfeit or unauthorized commerce — knock-off goods or illicit merchandise.' },
+};
 
 function renderAi(ai) {
   const body = $('#aiBody');
@@ -161,6 +338,30 @@ function renderAi(ai) {
     confChip.textContent = `AI confidence ${Math.round(ai.confidence * 100)}%`;
     confChip.className = `chip ${ai.confidence >= 0.6 ? 'cyan' : ''}`;
     confChip.hidden = false;
+  }
+
+  // ---- threat-type banner (classified from the full report: engines, page, vulns) ----
+  const t = THREAT_PRESENTATION[ai.threat];
+  let threatBlock = '';
+  if (t) {
+    const conf = typeof ai.threatConfidence === 'number' ? ` <span class="mono">· ${Math.round(ai.threatConfidence * 100)}%</span>` : '';
+    threatBlock = `
+    <div class="threat-banner ${t.cls}">
+      <div class="threat-icon" aria-hidden="true">${t.icon}</div>
+      <div>
+        <div class="threat-title">Detected: ${esc(ai.threatLabel || t.icon + ' ' + ai.threat)}${conf}</div>
+        <div class="threat-desc">${esc(t.desc)}${ai.threatAdjusted ? ' · Threat type confirmed by cross-checking engine categories.' : ''}</div>
+      </div>
+    </div>`;
+  } else if (ai.verdict === 'safe') {
+    threatBlock = `<div class="threat-banner none"><div class="threat-icon" aria-hidden="true">🛡️</div><div><div class="threat-title">No specific threat type identified</div><div class="threat-desc">No phishing, scam, malware, or other threat pattern matched the evidence in this report.</div></div></div>`;
+  }
+  // alternate hypotheses the AI considered (small chips under the banner)
+  const altThreats = (ai.threatProbabilities || []).filter((p) => p.type !== ai.threat && p.value >= 0.15);
+  if (altThreats.length) {
+    threatBlock += `<div class="tag-cloud" style="margin-top:8px">${altThreats
+      .map((p) => `<span class="chip" title="alternative considered by the AI">also possible: ${esc(p.type.replace(/_/g, ' '))} ${Math.round(p.value * 100)}%</span>`)
+      .join('')}</div>`;
   }
 
   const riskPct = ai.riskScore === null || ai.riskScore === undefined ? null : Math.round(ai.riskScore * 100);
@@ -209,9 +410,10 @@ function renderAi(ai) {
         <div class="verdict-sub">${esc(v.sub)}${ai.adjusted ? ' · Verdict raised after cross-checking engine results.' : ''}</div>
       </div>
     </div>
+    ${threatBlock}
     ${riskMeter}
     ${factorsBlock}
-    <p class="muted small" style="margin:14px 0 0">The AI verdict is an advisory layer over the scan report — always weigh it together with the engine results below.</p>
+    <p class="muted small" style="margin:14px 0 0">The AI verdict and threat classification are advisory layers over the scan report — always weigh them together with the engine results below.</p>
   `;
 }
 
@@ -332,34 +534,81 @@ function renderTargetSummary(trace) {
   `;
 }
 
-/* ---------------------------- web results (what the web says) ---------------------------- */
+/* ---------------------------- page security card ---------------------------- */
 
-function renderWebResults(w) {
-  const body = $('#webResultsBody');
-  const countLabel = $('#webResultsCount');
-  countLabel.textContent = '';
+const SEVERITY_META = {
+  high: { icon: '⛔', chip: 'red', label: 'High' },
+  medium: { icon: '⚠', chip: 'amber', label: 'Medium' },
+  low: { icon: '•', chip: '', label: 'Low' },
+  info: { icon: '·', chip: '', label: 'Info' },
+};
 
-  if (!w || w.error) {
-    body.innerHTML = `<div class="notice amber"><strong>Web results unavailable.</strong> ${esc(w ? w.error : 'no data')}</div>`;
+function renderSecurity(s) {
+  const body = $('#securityBody');
+  const srcChip = $('#secSourceChip');
+  srcChip.hidden = true;
+
+  if (!s || (!s.available && s.error)) {
+    body.innerHTML = `<div class="notice amber"><strong>Page security assessment unavailable.</strong> ${esc(s ? s.error : 'no data')}</div>`;
     return;
   }
-  if (!w.results || !w.results.length) {
-    body.innerHTML = '<p class="empty-note">No web results found for this domain.</p>';
-    return;
+
+  if (srcChip) {
+    srcChip.textContent = s.source === 'tracer' ? 'tracer capture' : 'live page fetch';
+    srcChip.hidden = false;
   }
-  countLabel.textContent = `${w.resultCount || w.results.length} results`;
-  body.innerHTML = w.results
-    .map(
-      (r) => `<a class="web-hit" href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">
-        <span class="web-rank">${r.rank || '·'}</span>
-        <span class="ph-text">
-          <span class="ph-title">${esc(r.title || r.link)}</span>
-          <span class="web-src">${esc(r.source || hostOf(r.link))}</span>
-          ${r.description ? `<span class="web-desc">${esc(truncateMiddle(r.description, 180))}</span>` : ''}
-        </span>
-      </a>`
-    )
-    .join('');
+
+  // when the primary fetcher failed but the tracer's own capture was analyzed anyway,
+  // surface the fetcher error as a note above the (still real) results
+  const fetcherNote = s.error ? `<div class="notice amber"><strong>Fallback used.</strong> ${esc(s.error)}</div>` : '';
+
+  const gradeCls = s.score >= 85 ? 'green' : s.score >= 55 ? 'amber' : 'red';
+  const stats = s.stats || {};
+
+  const statChips = [];
+  if (stats.headerChecksTotal) statChips.push(`${stats.headerChecksPassed}/${stats.headerChecksTotal} security headers`);
+  if (stats.cookiesAnalyzed) statChips.push(`${stats.cookiesInsecure ? `${stats.cookiesInsecure} insecure of ` : ''}${stats.cookiesAnalyzed} cookie${stats.cookiesAnalyzed === 1 ? '' : 's'}`);
+  if (stats.mixedContentActive) statChips.push(`${stats.mixedContentActive} active mixed content`);
+  if (stats.mixedContentPassive) statChips.push(`${stats.mixedContentPassive} passive mixed content`);
+  if (stats.passwordFormOverHttp) statChips.push('password form over HTTP');
+  if (stats.externalFormAction) statChips.push('external form target');
+  if (stats.libraries && stats.libraries.length) statChips.push(`stack: ${stats.libraries.join(', ')}`);
+  if (!s.https) statChips.push('no HTTPS');
+
+  const findingsBlock = (s.findings || []).length
+    ? s.findings
+        .map((f) => {
+          const meta = SEVERITY_META[f.severity] || SEVERITY_META.info;
+          return `<div class="finding severity-${esc(f.severity)}">
+            <span class="chip ${meta.chip}">${meta.icon} ${meta.label}</span>
+            <div class="finding-text">
+              <div class="finding-title">${esc(f.title)}</div>
+              <div class="finding-detail">${esc(f.detail)}</div>
+            </div>
+          </div>`;
+        })
+        .join('')
+    : '<p class="empty-note">No issues detected — the page passed every passive security check. A missing check would have flagged weak headers, insecure cookies, mixed content, or outdated software.</p>';
+
+  body.innerHTML = `
+    ${fetcherNote}
+    <div class="sec-hero">
+      <div class="sec-grade ${gradeCls}"><b>${esc(s.grade)}</b><span>${s.score}/100</span></div>
+      <div class="sec-legend">
+        <div class="sec-legend-row">
+          <span class="chip red">⛔ ${s.counts.high} high</span>
+          <span class="chip amber">⚠ ${s.counts.medium} medium</span>
+          <span class="chip">${s.counts.low} low</span>
+        </div>
+        <div class="muted small">${statChips.length ? statChips.map((c) => esc(c)).join(' · ') : 'No security signals collected.'}</div>
+      </div>
+    </div>
+    <div class="sec-bar" title="security score">
+      <i style="width:${s.score}%;background:${s.score >= 85 ? '#34d399' : s.score >= 55 ? '#fbbf24' : '#f87171'}"></i>
+    </div>
+    <div class="section-label">Findings</div>
+    ${findingsBlock}
+  `;
 }
 
 /* ---------------------------- path diagram ---------------------------- */
